@@ -80,7 +80,8 @@ export async function GET(request: NextRequest) {
 // signed off, e.g. "mounting_rail" or "checked"; value = the name).
 // "panel_plan": a Stock Out lorry's panel loading checklist (how each panel model is loaded,
 // full boxes or box + loose, and the ticked lines). "panel_return": the panels Site Check
-// confirmed came back (key = "returned|<model>", value = the count).
+// confirmed came back (key = "returned|<model>", value = the count). "site_issue": a problem found
+// at Site Check (key = "<id>|<item>|<issue>", value = the quantity).
 const KINDS = [
   "mounting_part",
   "mounting_box",
@@ -92,6 +93,7 @@ const KINDS = [
   "signoff",
   "panel_plan",
   "panel_return",
+  "site_issue",
 ] as const;
 
 const putSchema = z.object({

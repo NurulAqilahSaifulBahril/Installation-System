@@ -403,6 +403,35 @@ type VerificationMaterial =
   // All panels scanned on site by the driver (Loading tab).
   | "arrived";
 type VerificationRecord = { jobRef: string; material: string; by: string };
+
+// Who prepared or packed (the items), as against who checked, loaded or confirmed on site.
+const PREPARER_MATERIALS = new Set([
+  "panel",
+  "inverter",
+  "battery",
+  "mounting",
+  "mounting_rail",
+  "mounting_hook",
+  "electrical",
+  "commercial",
+  "scanned",
+]);
+// The names that prepared or packed these jobs / lorries (from the saved records).
+function preparerNamesOf(verifications: VerificationRecord[], refs: string[]): string[] {
+  const want = new Set(refs);
+  return verifications.filter((r) => want.has(r.jobRef) && PREPARER_MATERIALS.has(r.material) && r.by).map((r) => r.by);
+}
+// Checked by must be a different person from Prepared / Packed by: the preparer names that match
+// a checker (ignoring case and extra spaces).
+const personKey = (name: string) => name.trim().toLocaleLowerCase("en-MY").replace(/\s+/g, " ");
+function sameCheckerNames(checkers: (string | undefined)[], preparers: (string | undefined)[]): string[] {
+  const check = new Set(checkers.filter((n): n is string => !!n && !!n.trim()).map(personKey));
+  const out = new Map<string, string>();
+  preparers.forEach((n) => {
+    if (n && n.trim() && check.has(personKey(n))) out.set(personKey(n), n.trim());
+  });
+  return Array.from(out.values());
+}
 // Transactions table tabs. Loading (Stock Out only): verified jobs already moved to the customer's house.
 // "loading" / "siteCheck": the Loading page's two tabs, also on the Stock Out list.
 type TxStatusTab = "toVerify" | "verified" | "loading" | "siteCheck";
@@ -2046,6 +2075,7 @@ function Dashboard({
     if (activeTx) {
       return (
         <TransactionInspectionPage
+          signedInName={username}
           tx={activeTx}
           viewOnly={access === "loading"}
           onRecord={(material) => recordVerification(activeTx.reference, material)}
@@ -2087,6 +2117,7 @@ function Dashboard({
         // The job page shows only its window (a fixed overlay); this holder takes no space.
         <div style={{ height: 0, overflow: "visible" }}>
         <TransactionInspectionPage
+          signedInName={username}
           tx={dialogTx}
           openDialog={lorryDialog.kind}
           viewOnly
@@ -2101,6 +2132,11 @@ function Dashboard({
         </div>
       )}
       <StockOutLorryPage
+        signedInName={username}
+        preparerNames={preparerNamesOf(verifications, [
+          stockOutLorryKey(outLorryView.day, outLorryView.driver, outLorryView.plate, outLorryView.runId),
+          ...outLorryView.txIds.map((id) => transactions.find((t) => t.id === id)?.reference ?? ""),
+        ])}
         onOpenJobDialog={(txId, kind) => setLorryDialog({ txId, kind })}
         driver={outLorryView.driver}
         plate={outLorryView.plate}
@@ -2162,6 +2198,11 @@ function Dashboard({
   if (lorryView) {
     return (
       <LorryLoadingPage
+        signedInName={username}
+        preparerNames={preparerNamesOf(
+          verifications,
+          lorryView.txIds.map((id) => transactions.find((t) => t.id === id)?.reference ?? ""),
+        )}
         driver={lorryView.driver}
         plate={lorryView.plate}
         stage={lorryView.stage ?? "preparing"}
@@ -4408,6 +4449,7 @@ function StockOutVerificationPage({
   onRecord,
   loaded,
   preparedBy,
+  signedInName = "",
   viewOnly = false,
   openDialog,
 }: {
@@ -4421,6 +4463,8 @@ function StockOutVerificationPage({
   openDialog?: "do" | "report" | "pv";
   // Who completed each item of this job (material -> name), shown under its table.
   preparedBy: Record<string, string>;
+  // Who is signed in (confirms on site, so must not be who prepared / packed it).
+  signedInName?: string;
   onBack: () => void;
   onUpdateStatus: (newStatus: StockTransactionStatus, remark?: string) => void;
 }) {
@@ -4778,6 +4822,13 @@ function StockOutVerificationPage({
   const siteProgress = siteTabTotal > 0 ? Math.min(100, Math.round((siteTabScans.length / siteTabTotal) * 100)) : 0;
   // Site Check's Submit: every panel, inverter and battery scanned on site.
   const siteAllDone = (["panel", "inverter", "battery"] as const).every((c) => siteOf(c).length >= siteTotalOf(c));
+  // Site Check's Submit: the signed-in person must not be who prepared / packed this job.
+  const siteSameChecker = sameCheckerNames(
+    [signedInName],
+    Object.entries(preparedBy)
+      .filter(([material]) => PREPARER_MATERIALS.has(material))
+      .map(([, name]) => name),
+  );
   const siteLeft = (["panel", "inverter", "battery"] as const)
     .filter((c) => siteOf(c).length < siteTotalOf(c))
     .map((c) => `${STOCK_OUT_TABS.find(([key]) => key === c)?.[1] ?? c} ${siteOf(c).length}/${siteTotalOf(c)}`);
@@ -6213,12 +6264,18 @@ function StockOutVerificationPage({
                 Still to scan on site: {siteLeft.join(", ")}.
               </span>
             )}
+            {siteSameChecker.length > 0 && (
+              <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
+                Checked by must be a different person from Prepared / Packed by ({siteSameChecker.join(", ")}). Ask another
+                person to sign in and submit.
+              </span>
+            )}
             <button
               className={`${styles.btnActionPrimary} ${
-                siteAllDone ? styles.btnSubmitReady : styles.btnSubmitHidden
+                siteAllDone && siteSameChecker.length === 0 ? styles.btnSubmitReady : styles.btnSubmitHidden
               }`}
               type="button"
-              disabled={!siteAllDone}
+              disabled={!siteAllDone || siteSameChecker.length > 0}
               onClick={() => {
                 setArrivedNow(true);
                 onRecord("arrived");
@@ -7503,8 +7560,11 @@ function TransactionInspectionPage({
   preparedBy = {},
   viewOnly = false,
   openDialog,
+  signedInName = "",
 }: {
   tx: StockTransaction;
+  // Who is signed in (Site Check's Submit must be a different person from who prepared it).
+  signedInName?: string;
   onRecord: (material: VerificationMaterial) => void | Promise<boolean>;
   loaded?: boolean;
   // Loading access: look only; the one button left is Loading on a verified Stock Out job.
@@ -7539,6 +7599,7 @@ function TransactionInspectionPage({
         preparedBy={preparedBy}
         viewOnly={viewOnly}
         openDialog={openDialog}
+        signedInName={signedInName}
       />
     );
   }
@@ -8448,71 +8509,6 @@ function HomeTab({
   // that lorry's own page (no customer table here).
   // Stock Out › Site Check: the same lorry rows; each customer in a row opens its own Site Check.
   const showLorryRows = !!onOpenLorry || outTabs || stockOutSiteCheck;
-  // Site Check: each lorry's panel loading checklist (Preparing) and the panels confirmed
-  // returned. A model loaded as full boxes has spare panels that come back with the lorry.
-  const lorryKeyOfRow = (row: { driver: string; plate: string; txs: StockTransaction[] }) =>
-    stockOutLorryKey(selectedDay, row.driver, row.plate, etaOf(row.txs[0])?.runId);
-  const siteLorryKeyList = stockOutSiteCheck ? Array.from(new Set(lorryRows.map(lorryKeyOfRow))).sort().join(",") : "";
-  const [siteLorryEntries, setSiteLorryEntries] = useState<{ job: string; kind: string; key: string; value: string }[]>([]);
-  useEffect(() => {
-    if (!siteLorryKeyList) {
-      setSiteLorryEntries([]);
-      return;
-    }
-    let cancelled = false;
-    fetch(`/api/warehouse/entries?jobs=${encodeURIComponent(siteLorryKeyList)}`, { credentials: "same-origin", cache: "no-store" })
-      .then(async (res) => (res.ok ? ((await res.json()) as { entries?: typeof siteLorryEntries }).entries ?? [] : []))
-      .then((entries) => {
-        if (!cancelled) setSiteLorryEntries(entries.filter((e) => e.kind === "panel_plan" || e.kind === "panel_return"));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [siteLorryKeyList]);
-  const [returnDraft, setReturnDraft] = useState<Record<string, string>>({});
-  const [returnSaving, setReturnSaving] = useState<string | null>(null);
-  const panelReturnsOf = (row: { driver: string; plate: string; txs: StockTransaction[] }) => {
-    const lorry = lorryKeyOfRow(row);
-    const mine = siteLorryEntries.filter((e) => e.job === lorry);
-    return panelLoadGroups(row.txs).flatMap((group) => {
-      // Spare panels: what Preparing saved as loaded (boxes x 36 + loose) over what is needed.
-      const plan = Object.fromEntries(mine.filter((e) => e.kind === "panel_plan").map((e) => [e.key, e.value]));
-      if (plan[`box|${group.model}`] === undefined && plan[`loose|${group.model}`] === undefined) return [];
-      const spare = panelPlanLoad(plan, group).spare;
-      if (spare === 0) return [];
-      const saved = mine.find((e) => e.kind === "panel_return" && e.key === `returned|${group.model}`)?.value;
-      return [{ lorry, model: group.model, spare, returned: saved === undefined ? null : Number(saved) }];
-    });
-  };
-  async function confirmPanelReturn(lorry: string, model: string, count: number) {
-    const draftKey = `${lorry}|${model}`;
-    setReturnSaving(draftKey);
-    // The lorry's full set of returns (other models kept).
-    const entries = [
-      ...siteLorryEntries
-        .filter((e) => e.job === lorry && e.kind === "panel_return" && e.key !== `returned|${model}`)
-        .map((e) => ({ kind: "panel_return", key: e.key, value: e.value })),
-      { kind: "panel_return", key: `returned|${model}`, value: String(count) },
-    ];
-    try {
-      const res = await fetch("/api/warehouse/entries", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ job: lorry, kinds: ["panel_return"], entries }),
-      });
-      if (!res.ok) throw new Error("not saved");
-      setSiteLorryEntries((prev) => [
-        ...prev.filter((e) => !(e.job === lorry && e.kind === "panel_return" && e.key === `returned|${model}`)),
-        { job: lorry, kind: "panel_return", key: `returned|${model}`, value: String(count) },
-      ]);
-    } catch {
-      window.alert("The returned panels were not saved. Check the connection and try again.");
-    } finally {
-      setReturnSaving(null);
-    }
-  }
   // Stock Out › Preparing: jobs whose units are all scanned (job page Submit), ticked in the
   // Customers column.
   const scannedRefs = new Set(verifications.filter((r) => r.material === "scanned").map((r) => r.jobRef));
@@ -9400,54 +9396,6 @@ function HomeTab({
                               {flowNote && (
                                 <div style={{ marginTop: "4px", fontSize: "11px", fontWeight: 700, color: flowNote.color }}>{flowNote.text}</div>
                               )}
-                              {/* Site Check: spare panels (loaded as full boxes) to confirm returned */}
-                              {stockOutSiteCheck &&
-                                panelReturnsOf(row).map((ret) => {
-                                  const draftKey = `${ret.lorry}|${ret.model}`;
-                                  const draft = returnDraft[draftKey] ?? String(ret.spare);
-                                  return (
-                                    <div
-                                      key={ret.model}
-                                      onClick={(e) => e.stopPropagation()}
-                                      onKeyDown={(e) => e.stopPropagation()}
-                                      style={{ marginTop: "6px", fontSize: "12px", color: "#000" }}
-                                    >
-                                      {ret.returned !== null ? (
-                                        <span style={{ color: "var(--green)", fontWeight: 700 }}>
-                                          ↩ ✓ {ret.returned} panels returned
-                                          {ret.returned !== ret.spare && (
-                                            <span style={{ color: "#b45309" }}> (expected {ret.spare})</span>
-                                          )}
-                                          <span style={{ color: "#555", fontWeight: 400 }}> · {ret.model}</span>
-                                        </span>
-                                      ) : (
-                                        <span style={{ display: "inline-flex", flexWrap: "wrap", gap: "6px", alignItems: "center" }}>
-                                          <span style={{ fontWeight: 700, color: "#b45309" }}>
-                                            ↩ {ret.spare} panels to return
-                                          </span>
-                                          <span style={{ color: "#555" }}>{ret.model}</span>
-                                          <input
-                                            type="number"
-                                            min={0}
-                                            inputMode="numeric"
-                                            aria-label={`Panels returned for ${ret.model}`}
-                                            value={draft}
-                                            onChange={(e) => setReturnDraft((prev) => ({ ...prev, [draftKey]: e.target.value }))}
-                                            style={{ width: "60px", padding: "4px 6px", border: "1px solid #cbd5e1", borderRadius: "6px" }}
-                                          />
-                                          <button
-                                            type="button"
-                                            className={styles.btnActionGhost}
-                                            disabled={returnSaving === draftKey || draft.trim() === "" || Number(draft) < 0}
-                                            onClick={() => void confirmPanelReturn(ret.lorry, ret.model, Math.round(Number(draft)))}
-                                          >
-                                            {returnSaving === draftKey ? "Saving…" : "Confirm returned"}
-                                          </button>
-                                        </span>
-                                      )}
-                                    </div>
-                                  );
-                                })}
                             </td>
                             <td>
                               {/* A lorry carries Stock Out jobs: the same ▼ mark as Stock Details */}
@@ -12146,6 +12094,8 @@ function LorryLoadingPage({
   day,
   txs,
   loadedRefs,
+  signedInName = "",
+  preparerNames = [],
   loadedBy,
   onSubmitAll,
   onBack,
@@ -12158,6 +12108,9 @@ function LorryLoadingPage({
   day: string;
   txs: StockTransaction[];
   loadedRefs: Set<string>;
+  // Who is signed in (the checker) and who prepared / packed these jobs.
+  signedInName?: string;
+  preparerNames?: string[];
   // Who pressed Submit for each loaded job (from the saved "loaded" records).
   loadedBy: Record<string, string>;
   // Marks every customer on the lorry loaded; false if any save failed.
@@ -12520,6 +12473,12 @@ function LorryLoadingPage({
               {submitError}
             </span>
           )}
+          {!allLoaded && sameCheckerNames([signedInName], preparerNames).length > 0 && (
+            <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
+              Checked by must be a different person from Prepared / Packed by (
+              {sameCheckerNames([signedInName], preparerNames).join(", ")}). Ask another person to sign in and submit.
+            </span>
+          )}
           {allLoaded ? (
             <button className={`${styles.btnActionPrimary} ${styles.btnSubmitDone}`} type="button" disabled>
               ✓ Submitted
@@ -12527,8 +12486,10 @@ function LorryLoadingPage({
           ) : (
             <button
               type="button"
-              className={`${styles.btnActionPrimary} ${allPhotos ? styles.btnSubmitReady : styles.btnSubmitHidden}`}
-              disabled={!allPhotos || submitting}
+              className={`${styles.btnActionPrimary} ${
+                allPhotos && sameCheckerNames([signedInName], preparerNames).length === 0 ? styles.btnSubmitReady : styles.btnSubmitHidden
+              }`}
+              disabled={!allPhotos || submitting || sameCheckerNames([signedInName], preparerNames).length > 0}
               title={allPhotos ? "Loaded onto the lorry: moves these jobs to Site Check" : "Take a lorry photo for every card first"}
               onClick={async () => {
                 setSubmitting(true);
@@ -12718,9 +12679,15 @@ function StockOutLorryPage({
   onSubmitAll,
   onBack,
   onOpenReport,
+  signedInName = "",
+  preparerNames = [],
 }: {
   // The day's Stock Out Report (opened on the Stock Out list).
   onOpenReport?: () => void;
+  // Who is signed in (presses Submit, so is the checker).
+  signedInName?: string;
+  // Who prepared / packed this lorry and its customers (saved records).
+  preparerNames?: string[];
   driver: string;
   plate: string;
   // The Stock Out tab it was opened from.
@@ -12960,6 +12927,9 @@ function StockOutLorryPage({
   // Loose Qty typed, saved for the lorry as "panel_plan".
   const [panelPlan, setPanelPlan] = useState<Record<string, string>>({});
   const panelPlanLoaded = useRef(false);
+  // Site Check issues (broken, not delivered, ...): saved for the lorry as "site_issue".
+  const [siteIssues, setSiteIssues] = useState<{ id: string; item: string; qty: string; issue: string }[]>([]);
+  const siteIssuesEdited = useRef(false);
   // Saved lorry quantities, read once; then saved (after a short pause) whenever one changes.
   const mountLoaded = useRef(false);
   useEffect(() => {
@@ -12974,8 +12944,13 @@ function StockOutLorryPage({
         let elecBox = "";
         const signoffs: Record<string, string> = {};
         const plan: Record<string, string> = {};
+        const issues: { id: string; item: string; qty: string; issue: string }[] = [];
         (data?.entries ?? []).forEach((entry) => {
           if (entry.kind === "panel_plan") plan[entry.key] = entry.value;
+          if (entry.kind === "site_issue") {
+            const [id, item, issue] = entry.key.split("|");
+            if (id && item && issue) issues.push({ id, item, issue, qty: entry.value });
+          }
           if (entry.kind === "mounting_part") parts[entry.key] = entry.value;
           if (entry.kind === "mounting_box") box = entry.value;
           if (entry.kind === "electrical_part") elec[entry.key] = entry.value;
@@ -12988,6 +12963,7 @@ function StockOutLorryPage({
         setElecQty((prev) => ({ ...elec, ...prev }));
         setElecBoxQty((prev) => prev || elecBox);
         setPanelPlan((prev) => ({ ...plan, ...prev }));
+        setSiteIssues((prev) => (prev.length > 0 ? prev : issues.sort((x, y) => x.id.localeCompare(y.id))));
         // Only a successful read lets later edits save (so a failed read cannot wipe them).
         if (data) {
           mountLoaded.current = true;
@@ -13024,6 +13000,22 @@ function StockOutLorryPage({
   // The lorry's panels by model. Once a quantity is changed, every model's Box Qty and Loose Qty
   // are saved (so Site Check knows how many spare panels come back).
   const panelGroups = useMemo(() => panelLoadGroups(txs), [txs]);
+  // Site Check issues: the complete rows (item, issue and a quantity) are saved after a short pause.
+  useEffect(() => {
+    if (!mountLoaded.current || !siteIssuesEdited.current) return;
+    const timer = setTimeout(() => {
+      const entries = siteIssues
+        .filter((row) => row.item && row.issue && Number(row.qty) > 0)
+        .map((row) => ({ kind: "site_issue" as const, key: `${row.id}|${row.item}|${row.issue}`, value: String(Math.round(Number(row.qty))) }));
+      void fetch("/api/warehouse/entries", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ job: lorryKey, kinds: ["site_issue"], entries }),
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [siteIssues, lorryKey]);
   useEffect(() => {
     if (!panelPlanLoaded.current) return;
     const timer = setTimeout(() => {
@@ -13730,6 +13722,140 @@ function StockOutLorryPage({
   const allScanned = pendingTxs.length > 0 && missing.length === 0;
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Checked by must be a different person from Prepared / Packed by: the checker is whoever is
+  // signed in (pressing Submit) and the name typed in this page's Checked by.
+  const checkKey = siteCheck ? "site_checked" : stage === "verified" ? "loading_checked" : "checked";
+  const sameChecker = sameCheckerNames(
+    [signedInName, signoff[checkKey]],
+    [
+      ...preparerNames,
+      ...Object.entries(lorryPackedBy)
+        .filter(([material]) => PREPARER_MATERIALS.has(material))
+        .map(([, name]) => name),
+      ...Object.entries(signoff)
+        .filter(([key]) => key !== "checked" && key !== "loading_checked" && key !== "site_checked")
+        .map(([, name]) => name),
+    ],
+  );
+  const checkerOk = sameChecker.length === 0;
+
+  // Site Check issues: one row per problem (Item, Qty, Issue). Editable until the lorry's Submit.
+  const SITE_ISSUE_TYPES = ["Broken", "Not delivered", "Missing", "Wrong item", "Damaged packaging", "Other"];
+  const renderSiteIssues = () => {
+    const issuesLocked = txs.every((tx) => loadedRefs.has(tx.reference));
+    // The items on this lorry (its cards), as the Item choices.
+    const itemChoices = lorryCards.filter((card) => card.count > 0).map((card) => card.label);
+    const update = (id: string, patch: Partial<{ item: string; qty: string; issue: string }>) => {
+      siteIssuesEdited.current = true;
+      setSiteIssues((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
+    };
+    const cell = { padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: "6px", fontSize: "13px", color: "#000", background: "#fff", height: "32px", boxSizing: "border-box" as const };
+    return (
+      <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
+        <h2 className={styles.inspectCardTitle}>Issues</h2>
+        {siteIssues.length === 0 ? (
+          <p className={styles.note} style={{ margin: "0 0 8px" }}>
+            {issuesLocked ? "No issue reported." : "No issue. Add one if an item is broken, not delivered or wrong."}
+          </p>
+        ) : (
+          <div className={styles.tableWrap}>
+            <table className={`${styles.detailTable} ${styles.lorryTable}`}>
+              <thead>
+                <tr>
+                  <th scope="col">Item</th>
+                  <th scope="col" className={styles.num}>Qty</th>
+                  <th scope="col">Issue</th>
+                  {!issuesLocked && <th scope="col" aria-label="Remove" />}
+                </tr>
+              </thead>
+              <tbody>
+                {siteIssues.map((row) => (
+                  <tr key={row.id}>
+                    <td style={{ verticalAlign: "middle" }}>
+                      {issuesLocked ? (
+                        row.item
+                      ) : (
+                        <select aria-label="Item" value={row.item} onChange={(e) => update(row.id, { item: e.target.value })} style={{ ...cell, width: "100%" }}>
+                          <option value="">Choose…</option>
+                          {Array.from(new Set([...itemChoices, ...(row.item ? [row.item] : [])])).map((label) => (
+                            <option key={label} value={label}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </td>
+                    <td className={styles.num} style={{ verticalAlign: "middle" }}>
+                      {issuesLocked ? (
+                        row.qty
+                      ) : (
+                        <input
+                          type="number"
+                          min={1}
+                          step={1}
+                          inputMode="numeric"
+                          aria-label="Qty"
+                          value={row.qty}
+                          onChange={(e) => update(row.id, { qty: e.target.value.replace(/[^0-9]/g, "") })}
+                          style={{ ...cell, width: "70px", textAlign: "right" }}
+                        />
+                      )}
+                    </td>
+                    <td style={{ verticalAlign: "middle" }}>
+                      {issuesLocked ? (
+                        row.issue
+                      ) : (
+                        <select aria-label="Issue" value={row.issue} onChange={(e) => update(row.id, { issue: e.target.value })} style={{ ...cell, width: "100%" }}>
+                          <option value="">Choose…</option>
+                          {SITE_ISSUE_TYPES.map((type) => (
+                            <option key={type} value={type}>
+                              {type}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </td>
+                    {!issuesLocked && (
+                      <td style={{ textAlign: "center", width: "40px", verticalAlign: "middle" }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            siteIssuesEdited.current = true;
+                            setSiteIssues((prev) => prev.filter((r) => r.id !== row.id));
+                          }}
+                          aria-label="Remove this issue"
+                          title="Remove this issue"
+                          style={{ border: 0, background: "transparent", cursor: "pointer", color: "#b91c1c", fontWeight: 700, padding: 0 }}
+                        >
+                          ✕
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {!issuesLocked && (
+          <button
+            type="button"
+            className={styles.btnActionGhost}
+            style={{ marginTop: "8px" }}
+            onClick={() => {
+              siteIssuesEdited.current = true;
+              setSiteIssues((prev) => [
+                ...prev,
+                { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, item: "", qty: "1", issue: "" },
+              ]);
+            }}
+          >
+            + Add issue
+          </button>
+        )}
+      </div>
+    );
+  };
 
   // Loading / Site Check: take photos of the active card's items on the lorry.
   const renderLoadingPhotoCard = () => (
@@ -14525,6 +14651,9 @@ function StockOutLorryPage({
       {/* Site Check: the photos come after the scanner */}
       {siteCheck && renderLoadingPhotoCard()}
 
+      {/* Site Check: issues found at the customer's house (below the photos) */}
+      {siteCheck && txs.length > 0 && renderSiteIssues()}
+
       {/* Mounting Structure card: the job page's Mounting Structure table, for the whole lorry */}
       {itemPick === "mounting" && txs.length > 0 && (
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
@@ -15003,6 +15132,12 @@ function StockOutLorryPage({
               {submitError}
             </span>
           )}
+          {!checkerOk && !(allVerified && (stage === "preparing" || notLoaded.length === 0)) && (
+            <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
+              Checked by must be a different person from Prepared / Packed by ({sameChecker.join(", ")}). Ask another
+              person to sign in and submit.
+            </span>
+          )}
           {allVerified && stage === "preparing" ? (
             // Preparing, already submitted: kept on Preparing (view only); Loading takes it on.
             <button className={`${styles.btnActionPrimary} ${styles.btnSubmitDone}`} type="button" disabled title="Submitted: continue on Stock Out › Loading">
@@ -15024,8 +15159,8 @@ function StockOutLorryPage({
               <button
                 type="button"
                 // Only once every card has its photo.
-                className={`${styles.btnActionPrimary} ${loadingPhotosMissing.length === 0 ? styles.btnSubmitReady : styles.btnSubmitHidden}`}
-                disabled={submitting || loadingPhotosMissing.length > 0}
+                className={`${styles.btnActionPrimary} ${loadingPhotosMissing.length === 0 && checkerOk ? styles.btnSubmitReady : styles.btnSubmitHidden}`}
+                disabled={submitting || loadingPhotosMissing.length > 0 || !checkerOk}
                 title={
                   loadingPhotosMissing.length === 0
                     ? siteCheck
@@ -15049,8 +15184,8 @@ function StockOutLorryPage({
           ) : (
             <button
               type="button"
-              className={`${styles.btnActionPrimary} ${allScanned ? styles.btnSubmitReady : styles.btnSubmitHidden}`}
-              disabled={!allScanned || submitting}
+              className={`${styles.btnActionPrimary} ${allScanned && checkerOk ? styles.btnSubmitReady : styles.btnSubmitHidden}`}
+              disabled={!allScanned || submitting || !checkerOk}
               title={allScanned ? "The lorry is checked: verify every customer and move them to Verified" : "Check every item card first"}
               onClick={async () => {
                 setSubmitting(true);
