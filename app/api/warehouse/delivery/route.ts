@@ -26,6 +26,8 @@ export type DeliveryCustomer = {
   phase: string;
   panel: string;
   inverter: string;
+  // The stop's battery as written on the Scheduling system's Delivery Schedule ("" = none).
+  batteryText: string;
   etaDate: string;
   etaTime: string;
   installDate: string;
@@ -77,6 +79,10 @@ type RawRun = {
   isWarehouseTransfer?: boolean;
   order?: number;
   jobIds?: string[];
+  // What each stop carries on this trip (the delivery sheet's Panel / Inverter / Battery cells,
+  // saved by the Scheduling system's sync): by job id. A battery-only stop has no panel or
+  // inverter here even though its invoice has them.
+  stopItems?: Record<string, { panel?: string; inverter?: string; battery?: string }>;
 };
 
 type RawGroup = {
@@ -194,8 +200,10 @@ export async function GET(request: Request) {
         const job: Record<string, unknown> = { ...(base ?? {}), ...update };
         const group = groupByJobId.get(jobId);
         const placement = placementByJobId.get(jobId);
-        const panel = str(job.panelDetails) || str(job.powerOutput);
-        totalPanels += panelCount(job, panel);
+        // The stop's own items when the Scheduling system has them for this trip, else the job's.
+        const stopItem = run.stopItems?.[jobId];
+        const panel = stopItem ? str(stopItem.panel) : str(job.panelDetails) || str(job.powerOutput);
+        totalPanels += stopItem ? panelCount({}, panel) : panelCount(job, panel);
         const warehouseJob = isWarehouseJob(job);
         if (warehouseJob) anyWarehouseJob = true;
         const visits = Array.isArray(job.visits) ? (job.visits as { date?: string; time?: string }[]) : [];
@@ -247,10 +255,16 @@ export async function GET(request: Request) {
           agent: str(job.agentName).trim().toUpperCase(),
           phase: phaseOf(job),
           panel,
-          inverter:
-            str(job.inverterBattery).trim() ||
-            str(job.derivedInverterModel) ||
-            (str(job.inverter) === "Not available" ? "" : str(job.inverter)),
+          inverter: stopItem
+            ? str(stopItem.inverter)
+            : str(job.inverterBattery).trim() ||
+              str(job.derivedInverterModel) ||
+              (str(job.inverter) === "Not available" ? "" : str(job.inverter)),
+          batteryText: stopItem
+            ? str(stopItem.battery)
+            : str(job.battery) && str(job.battery) !== "Not available"
+              ? str(job.battery)
+              : "",
           etaDate: str(job.arrivalDate) || deliveryDate,
           etaTime: str(job.arrivalTime) || departureTime,
           installDate,
@@ -259,7 +273,7 @@ export async function GET(request: Request) {
           teamClass,
           remark,
           atap: /\(ATAP\)/i.test(name),
-          battery: Boolean(str(job.battery)) && str(job.battery) !== "Not available",
+          battery: stopItem ? Boolean(str(stopItem.battery).trim()) : Boolean(str(job.battery)) && str(job.battery) !== "Not available",
           ev: Boolean(str(job.evDetails)),
           om: /o\s*&\s*m/i.test(remark) || /o\s*&\s*m/i.test(str(job.installationRemarks)),
           kohKengKiat: /koh\s*keng\s*kiat/i.test(name),

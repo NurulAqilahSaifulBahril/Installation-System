@@ -11664,6 +11664,8 @@ type DeliveryCustomerPayload = {
   phase: string;
   panel: string;
   inverter: string;
+  // The stop's battery as written on the Scheduling system's Delivery Schedule ("" = none).
+  batteryText?: string;
   etaDate: string;
   etaTime: string;
   installDate: string;
@@ -11817,6 +11819,7 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
               <col className="rti-col-phase" />
               <col className="rti-col-panel" />
               <col className="rti-col-inverter" />
+              <col className="rti-col-battery" />
               <col className="rti-col-eta" />
               <col className="rti-col-scheduling-team" />
               <col className="rti-col-remark" />
@@ -11829,7 +11832,7 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                       run.isWarehouse ? " is-warehouse-sub" : ""
                     }`}
                   >
-                    <th colSpan={11} scope="colgroup">
+                    <th colSpan={12} scope="colgroup">
                       <div className="schedule-band-sub-content">
                         <span className="schedule-band-week">{deliveryWeekLabel(run.weekLabel, run.deliveryDate)}</span>
                       </div>
@@ -11840,7 +11843,7 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                       run.isWarehouse ? " is-warehouse-main" : ""
                     }`}
                   >
-                    <th colSpan={11} scope="colgroup">
+                    <th colSpan={12} scope="colgroup">
                       <div className="rti-team-header-main">
                         <div className="rti-crew-grid">
                           <div className="rti-crew-col">
@@ -11878,13 +11881,14 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                     <th>Phase</th>
                     <th>Panel</th>
                     <th>Inverter</th>
+                    <th>Battery</th>
                     <th className="rti-th-darker">ETA</th>
                     <th>Scheduling Team</th>
                     <th>Remark</th>
                   </tr>
                   {run.customers.length === 0 && (
                     <tr>
-                      <td colSpan={11} style={{ padding: "12px", textAlign: "center", color: "var(--muted, #64748b)", fontStyle: "italic", fontSize: "12px" }}>
+                      <td colSpan={12} style={{ padding: "12px", textAlign: "center", color: "var(--muted, #64748b)", fontStyle: "italic", fontSize: "12px" }}>
                         No customers in this run yet.
                       </td>
                     </tr>
@@ -11952,6 +11956,10 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                         </td>
                         <td className="rti-edit-cell">
                           <textarea className="rti-cell-textarea" rows={2} readOnly value={c.inverter} aria-label={`Inverter for ${c.name}`} />
+                        </td>
+                        {/* Battery: the stop's own battery, as on the Scheduling system's Delivery Schedule */}
+                        <td className="rti-edit-cell">
+                          <textarea className="rti-cell-textarea" rows={2} readOnly value={c.batteryText ?? ""} aria-label={`Battery for ${c.name}`} />
                         </td>
                         <td className="rti-date rti-eta-cell">
                           <div className="rti-eta-container">
