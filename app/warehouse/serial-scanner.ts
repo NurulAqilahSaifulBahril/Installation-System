@@ -19,10 +19,16 @@
 //  - Snap: one full-resolution photo decoded carefully (several strips, both binarizers), for a
 //    label the live picture cannot read.
 //  - A beep and a vibration on each read.
+//  - Labels with two barcodes close together (S/N above P/C): every code seen within
+//    GROUP_WINDOW_MS of the first is handed over together, so staff pick the right one. ZXing
+//    reads one code per try, so its frames also take turns on the band's top and bottom halves.
 
 import { cameraErrorMessage } from "./camera";
 
+// A code is read again only after it has been out of view this long.
 const REPEAT_LOCKOUT_MS = 1200;
+// Codes seen this soon after the first one are one read (one label).
+const GROUP_WINDOW_MS = 500;
 export const SCAN_BAND = 0.4;
 const SCAN_INTERVAL_MS = 16;
 const ENHANCE_CLIP = 0.01;
@@ -38,8 +44,8 @@ export type SerialScanner = {
   zoom: { min: number; max: number; step: number; value: number } | null;
   setTorch: (on: boolean) => Promise<boolean>;
   setZoom: (value: number) => Promise<void>;
-  // Decodes one full-resolution photo of the label; the serial, or null when none is found.
-  snap: () => Promise<string | null>;
+  // Decodes one full-resolution photo of the label: every code found (empty when none).
+  snap: () => Promise<string[]>;
   engine: "native" | "zxing";
 };
 
@@ -133,7 +139,8 @@ function beep() {
 
 // Starts the camera on `video` and calls onRead with each serial read. Throws a message that
 // says why the camera did not start.
-export async function startSerialScanner(video: HTMLVideoElement, onRead: (serial: string) => void): Promise<SerialScanner> {
+// onRead gets one or more codes: more than one when a label shows several barcodes.
+export async function startSerialScanner(video: HTMLVideoElement, onRead: (codes: string[]) => void): Promise<SerialScanner> {
   if (typeof navigator === "undefined" || typeof navigator.mediaDevices?.getUserMedia !== "function") {
     throw new Error(cameraErrorMessage(null));
   }
@@ -212,18 +219,33 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
 
   let running = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let lastValue = "";
-  let lastAt = 0;
-  const read = (raw: string) => {
-    const value = raw.trim();
-    if (!value) return;
+  // When each code was last seen: a code still in view is not read again.
+  const lastSeen = new Map<string, number>();
+  // Codes gathered since the first new one, handed over when the window closes.
+  let group: string[] = [];
+  let groupTimer: ReturnType<typeof setTimeout> | null = null;
+  const flush = () => {
+    const codes = group;
+    group = [];
+    groupTimer = null;
+    if (running && codes.length) onRead(codes);
+  };
+  const read = (values: string[]) => {
     const now = performance.now();
-    if (value === lastValue && now - lastAt < REPEAT_LOCKOUT_MS) return;
-    lastValue = value;
-    lastAt = now;
-    beep();
-    if (navigator.vibrate) navigator.vibrate(55);
-    onRead(value);
+    for (const raw of values) {
+      const value = raw.trim();
+      if (!value) continue;
+      const prev = lastSeen.get(value);
+      lastSeen.set(value, now);
+      if (group.includes(value)) continue;
+      if (prev !== undefined && now - prev < REPEAT_LOCKOUT_MS) continue;
+      group.push(value);
+      if (group.length === 1) {
+        beep();
+        if (navigator.vibrate) navigator.vibrate(55);
+        groupTimer = setTimeout(flush, GROUP_WINDOW_MS);
+      }
+    }
   };
   const step = async () => {
     if (!running) return;
@@ -235,14 +257,20 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
         if (img && detector && ctx) {
           ctx.putImageData(img, 0, 0);
           const codes = await detector.detect(canvas);
-          if (codes?.length && codes[0].rawValue) read(codes[0].rawValue);
+          if (codes?.length) read(codes.map((c) => c.rawValue ?? ""));
         } else if (img && reader && zx && buf) {
           const data = img.data;
           for (let i = 0, j = 0; j < buf.length; i += 4, j++) buf[j] = (0xff << 24) | (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
           // RGBLuminanceSource (not the canvas source, which inverts every second frame).
-          const source = new zx.RGBLuminanceSource(buf, w, h);
+          let source: import("@zxing/library").LuminanceSource = new zx.RGBLuminanceSource(buf, w, h);
+          // Turns: whole band, top half, bottom half (each code of a two-barcode label alone).
+          const part = Math.floor(frameNo / 2) % 3;
+          if (part > 0) {
+            const half = Math.round(h * 0.55);
+            source = source.crop(0, part === 1 ? 0 : h - half, w, half);
+          }
           const bitmap = new zx.BinaryBitmap(even ? new zx.HybridBinarizer(source) : new zx.GlobalHistogramBinarizer(source));
-          read(reader.decodeWithState(bitmap).getText());
+          read([reader.decodeWithState(bitmap).getText()]);
         }
       } catch {
         // nothing found in most frames: normal
@@ -270,7 +298,12 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
   // Snap: a full-resolution still (the camera's own photo where the browser allows it, else the
   // current video frame), then several horizontal strips of it, each tried with both binarizers
   // and, where there is one, the browser's reader.
-  const snap = async (): Promise<string | null> => {
+  const snap = async (): Promise<string[]> => {
+    const found: string[] = [];
+    const add = (raw: string | undefined) => {
+      const v = (raw ?? "").trim();
+      if (v && !found.includes(v)) found.push(v);
+    };
     let source: CanvasImageSource = video;
     let sw = video.videoWidth;
     let sh = video.videoHeight;
@@ -285,16 +318,19 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
         // the video frame instead
       }
     }
-    if (!sw || !sh) return null;
+    if (!sw || !sh) return found;
     const still = document.createElement("canvas");
     const sctx = still.getContext("2d", { willReadFrequently: true });
-    if (!sctx) return null;
-    // Strips across the middle (the scan frame), then the whole picture.
+    if (!sctx) return found;
+    // Strips across the middle (the scan frame), its upper and lower parts (a second barcode
+    // just above or below), then the whole picture.
     const strips: [number, number][] = [
       [0.4, 0.2],
       [0.3, 0.4],
       [0.45, 0.1],
       [0.35, 0.3],
+      [0.3, 0.2],
+      [0.5, 0.2],
       [0, 1],
     ];
     for (const [top, height] of strips) {
@@ -306,7 +342,7 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
       if (detector) {
         try {
           const codes = await detector.detect(still);
-          if (codes?.length && codes[0].rawValue) return codes[0].rawValue.trim();
+          codes?.forEach((c) => add(c.rawValue));
         } catch {
           // ZXing below
         }
@@ -330,9 +366,8 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
               const lum = new zx.RGBLuminanceSource(px, sw, hh);
               const text = multi
                 .decode(new zx.BinaryBitmap(global ? new zx.GlobalHistogramBinarizer(lum) : new zx.HybridBinarizer(lum)))
-                .getText()
-                .trim();
-              if (text) return text;
+                .getText();
+              add(text);
             } catch {
               // next try
             }
@@ -340,7 +375,10 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
         }
       }
     }
-    return null;
+    // Snapped codes count as seen: the live picture does not read them again straight after.
+    const now = performance.now();
+    found.forEach((v) => lastSeen.set(v, now));
+    return found;
   };
 
   return {
@@ -369,6 +407,7 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (seria
     stop: () => {
       running = false;
       if (timer) clearTimeout(timer);
+      if (groupTimer) clearTimeout(groupTimer);
       stream.getTracks().forEach((t) => t.stop());
       if (video.srcObject === stream) video.srcObject = null;
     },

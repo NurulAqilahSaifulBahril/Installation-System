@@ -424,6 +424,9 @@ function preparerNamesOf(verifications: VerificationRecord[], refs: string[]): s
 // Checked by must be a different person from Prepared / Packed by: the preparer names that match
 // a checker (ignoring case and extra spaces).
 const personKey = (name: string) => name.trim().toLocaleLowerCase("en-MY").replace(/\s+/g, " ");
+// A lorry's checker names: "checked" / "loading_checked" / "site_checked" (the older one name for
+// the lorry) and "<that>:<row>" (one per row, next to Prepared / Packed by).
+const isCheckedKey = (key: string) => /^(checked|loading_checked|site_checked)(:|$)/.test(key);
 function sameCheckerNames(checkers: (string | undefined)[], preparers: (string | undefined)[]): string[] {
   const check = new Set(checkers.filter((n): n is string => !!n && !!n.trim()).map(personKey));
   const out = new Map<string, string>();
@@ -8632,9 +8635,13 @@ function HomeTab({
   const lorryNames = (keys: string[]) =>
     unique(
       Array.from(prepLorryJobs.entries()).flatMap(([lorry, refs]) => {
-        const typed = unique(
-          keys.map((k) => prepLorryEntries.find((e) => e.job === lorry && e.key === k)?.value || sampleLorrySignoffs(lorry)[k]),
-        );
+        const typed = unique([
+          ...keys.map((k) => prepLorryEntries.find((e) => e.job === lorry && e.key === k)?.value || sampleLorrySignoffs(lorry)[k]),
+          // Checked by is now one name per row ("checked:<row>").
+          ...(keys.includes("checked")
+            ? prepLorryEntries.filter((e) => e.job === lorry && e.key.startsWith("checked:")).map((e) => e.value)
+            : []),
+        ]);
         if (typed.length > 0) return typed;
         if (keys.includes("checked")) {
           return verifications.filter((r) => r.material === "job" && refs.includes(r.jobRef)).map((r) => r.by);
@@ -12427,7 +12434,7 @@ function LorryLoadingPage({
                       <div className={styles.lorryCustName}>{schedule?.customerName ?? tx.party}</div>
                       <div className={styles.lorryInvoice}>{schedule?.jobId ?? tx.reference}</div>
                     </td>
-                    <td>{schedule?.agentName || "—"}</td>
+                    <td className={styles.lorryAgent}>{schedule?.agentName || "—"}</td>
                     <td style={{ whiteSpace: "nowrap" }}>{schedule?.customerPhone || "—"}</td>
                     <td className={styles.lorryAddress}>{schedule?.customerAddress || "—"}</td>
                     <td style={{ whiteSpace: "nowrap" }}>
@@ -13176,6 +13183,7 @@ function StockOutLorryPage({
               <th scope="col">Item</th>
               <th scope="col" className={styles.num}>Box Qty</th>
               <th scope="col" style={{ color: "var(--green)" }}>Packed by</th>
+              <th scope="col" style={{ color: "var(--green)" }}>{checkedLabel}</th>
             </tr>
           </thead>
           <tbody>
@@ -13199,6 +13207,7 @@ function StockOutLorryPage({
                   <td className={styles.num}>{box || "—"}</td>
                   {/* Who prepared the lorry's electrical items / special material */}
                   <td>{packedBy || "—"}</td>
+                  <td>{checkedName(packedKey) || "—"}</td>
                 </tr>
               );
             })}
@@ -13295,9 +13304,9 @@ function StockOutLorryPage({
   // Stock Out › Loading: the tables follow Preparing, and every quantity is shown as text (no box).
   const qtyTextOnly = stage === "verified";
   // Stock Out › Loading: Preparing's Packed / Prepared by names are shown as text only; Loading's
-  // own "Loading Checked by" (key "loading_checked") is the one name typed there.
+  // own "Loading Checked by" names (keys "loading_checked:<row>") are the ones typed there.
   const signoffField = (key: string, label: string, recorded: string, align: "right" | "left" = "right") =>
-    stage === "verified" && key !== "loading_checked" && key !== "site_checked" ? (
+    stage === "verified" && !isCheckedKey(key) ? (
       <div
         style={{
           display: "flex",
@@ -13734,18 +13743,77 @@ function StockOutLorryPage({
   // signed in (pressing Submit) and the name typed in this page's Checked by.
   const checkKey = siteCheck ? "site_checked" : stage === "verified" ? "loading_checked" : "checked";
   const sameChecker = sameCheckerNames(
-    [signedInName, signoff[checkKey]],
+    [
+      signedInName,
+      ...Object.entries(signoff)
+        .filter(([key]) => key === checkKey || key.startsWith(`${checkKey}:`))
+        .map(([, name]) => name),
+    ],
     [
       ...preparerNames,
       ...Object.entries(lorryPackedBy)
         .filter(([material]) => PREPARER_MATERIALS.has(material))
         .map(([, name]) => name),
       ...Object.entries(signoff)
-        .filter(([key]) => key !== "checked" && key !== "loading_checked" && key !== "site_checked")
+        .filter(([key]) => !isCheckedKey(key))
         .map(([, name]) => name),
     ],
   );
   const checkerOk = sameChecker.length === 0;
+
+  // Checked by: one name per row, in a column next to Prepared / Packed by (or beside it when that
+  // is a field under the table). Saved for the lorry as "<checkKey>:<row>", where <row> is the
+  // Prepared / Packed by key ("panel|<model>", "inverter|<serial>", "mounting_rail",
+  // "electrical", ...). A row starts with the lorry's one older name, else (Preparing) who
+  // pressed Submit. Loading and Site Check have their own: "Loading Checked by", "Site Checked by".
+  const checkedLabel = siteCheck ? "Site Checked by" : stage === "verified" ? "Loading Checked by" : "Checked by";
+  const checkedFallback =
+    signoff[checkKey] ??
+    (stage === "verified" ? "" : Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", "));
+  const checkedName = (row: string) => signoff[`${checkKey}:${row}`] ?? checkedFallback;
+  const checkedCell = (row: string, what: string) => {
+    const key = `${checkKey}:${row}`;
+    return (
+      <td style={{ verticalAlign: "middle" }}>
+        <input
+          type="text"
+          value={checkedName(row)}
+          placeholder="—"
+          maxLength={100}
+          readOnly={signoffLocked}
+          onChange={(e) => {
+            if (signoffLocked) return;
+            signoffEdited.current = true;
+            const value = e.target.value;
+            setSignoff((prev) => ({ ...prev, [key]: value }));
+          }}
+          aria-label={signoffLocked ? `${checkedLabel} for ${what}` : `${checkedLabel} for ${what} (editable)`}
+          title={signoffLocked ? "Submitted: view only" : `Type who checked ${what}`}
+          style={{
+            width: "100%",
+            minWidth: "120px",
+            height: "32px",
+            boxSizing: "border-box",
+            padding: "6px 0",
+            verticalAlign: "middle",
+            border: "1px solid transparent",
+            outline: "none",
+            background: "transparent",
+            fontSize: "13px",
+            color: "#000",
+            fontWeight: 600,
+          }}
+        />
+      </td>
+    );
+  };
+  // Prepared / Packed by under a table, with its Checked by beside it.
+  const signoffPair = (row: string, label: string, recorded: string) => (
+    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", columnGap: "20px" }}>
+      {signoffField(row, label, recorded)}
+      {signoffField(`${checkKey}:${row}`, checkedLabel, checkedFallback)}
+    </div>
+  );
 
   // Site Check issues: one row per problem (Item, Qty, Issue). Editable until the lorry's Submit.
   const SITE_ISSUE_TYPES = ["Broken", "Not delivered", "Missing", "Wrong item", "Damaged packaging", "Other"];
@@ -13868,7 +13936,7 @@ function StockOutLorryPage({
   // Loading / Site Check: take photos of the active card's items on the lorry.
   const renderLoadingPhotoCard = () => (
     <>
-      {/* Loading: take a photo of the active card's items on the lorry, below the cards. */}
+      {/* Loading: take a photo of the active card's items on the lorry, below its table. */}
       {stage === "verified" && LOADING_PHOTO_ITEMS.includes(itemPick) && txs.length > 0 && (
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
           {(() => {
@@ -14153,7 +14221,7 @@ function StockOutLorryPage({
                       <div className={styles.lorryCustName}>{schedule?.customerName ?? tx.party}</div>
                       <div className={styles.lorryInvoice}>{schedule?.jobId ?? tx.reference}</div>
                     </td>
-                    <td>{schedule?.agentName || "—"}</td>
+                    <td className={styles.lorryAgent}>{schedule?.agentName || "—"}</td>
                     <td>{schedule?.panelBrand || "—"}</td>
                     {/* Panel Power: the job's panel wattage, else the wattage in the invoice's panel line */}
                     <td style={{ whiteSpace: "nowrap" }}>
@@ -14220,9 +14288,6 @@ function StockOutLorryPage({
         </div>
       )}
 
-      {/* Loading: the photos of the active card, below the cards (Site Check: below the scanner) */}
-      {!siteCheck && renderLoadingPhotoCard()}
-
       {/* Panel: one row per panel model, with the boxes (36 pcs each) and loose panels loaded */}
       {itemPick === "panel" && panelGroups.length > 0 && (
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
@@ -14240,6 +14305,7 @@ function StockOutLorryPage({
                   <th scope="col" className={styles.num}>Box Qty</th>
                   <th scope="col" className={styles.num}>Loose Qty</th>
                   <th scope="col">Prepared by</th>
+                  <th scope="col">{checkedLabel}</th>
                 </tr>
               </thead>
               <tbody>
@@ -14333,6 +14399,7 @@ function StockOutLorryPage({
                         </td>
                         );
                       })()}
+                      {checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
                     </tr>
                   );
                 })}
@@ -14548,6 +14615,7 @@ function StockOutLorryPage({
                               <th scope="col">{pickedLabel} Brand</th>
                               <th scope="col" className={styles.num}>Quantity</th>
                               {!siteCheck && <th scope="col">Prepared by</th>}
+                              <th scope="col">{checkedLabel}</th>
                               <th scope="col" aria-label="Remove" />
                             </tr>
                           </thead>
@@ -14619,6 +14687,7 @@ function StockOutLorryPage({
                                     </td>
                                     );
                                   })()}
+                                  {checkedCell(`${itemPick}|${scan.code}`, scan.code)}
                                   <td style={{ textAlign: "center", width: "40px" }}>
                                     {/* A submitted customer's scans can no longer be removed (Site Check: once
                                         checked on site) */}
@@ -14651,7 +14720,7 @@ function StockOutLorryPage({
               {/* Who prepared the lorry's inverters / batteries (saved on the first scan): a column in
                   the scanned table; here only while nothing is scanned yet */}
               {!siteCheck && !txs.some((tx) => (scansByJob[tx.reference] ?? []).some((scan) => scan.category === itemPick)) &&
-                signoffField(itemPick, "Prepared by", lorryPackedBy[itemPick] || "")}
+                signoffPair(itemPick, "Prepared by", lorryPackedBy[itemPick] || "")}
 
         </div>
       )}
@@ -14695,6 +14764,7 @@ function StockOutLorryPage({
                           <th scope="col">Item</th>
                           <th scope="col" className={styles.num}>Box Qty</th>
                           <th scope="col" style={{ color: "var(--green)" }}>Packed by</th>
+                          <th scope="col" style={{ color: "var(--green)" }}>{checkedLabel}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -14719,6 +14789,7 @@ function StockOutLorryPage({
                               <td className={styles.num}>{box || "—"}</td>
                               {/* Who packed this item for the lorry (as below the table) */}
                               <td>{(signoff[mt.material] ?? lorryPackedBy[mt.material]) || "—"}</td>
+                              <td>{checkedName(mt.material) || "—"}</td>
                             </tr>
                           );
                         })}
@@ -14909,7 +14980,7 @@ function StockOutLorryPage({
               />
             </div>
             {/* Who packed this mounting tab for the lorry */}
-            {mountTabMaterial && signoffField(mountTabMaterial, "Packed by", lorryPackedBy[mountTabMaterial] || "")}
+            {mountTabMaterial && signoffPair(mountTabMaterial, "Packed by", lorryPackedBy[mountTabMaterial] || "")}
           </div>
           )}
         </div>
@@ -15010,7 +15081,7 @@ function StockOutLorryPage({
               />
             </div>
             {/* Who prepared the lorry's electrical items: saved when a quantity is first entered */}
-            {signoffField("electrical", "Prepared by", lorryPackedBy.electrical || "")}
+            {signoffPair("electrical", "Prepared by", lorryPackedBy.electrical || "")}
           </div>
           )}
         </div>
@@ -15102,24 +15173,17 @@ function StockOutLorryPage({
               />
             </div>
             {/* Who prepared the lorry's special materials: saved when a quantity is first entered */}
-            {signoffField("commercial", "Prepared by", lorryPackedBy.commercial || "")}
+            {signoffPair("commercial", "Prepared by", lorryPackedBy.commercial || "")}
           </div>
           )}
         </div>
       )}
 
-      {/* Checked by: whoever pressed Submit for this lorry ("—" until it is submitted). Loading has
-          its own "Loading Checked by", typed by whoever checks the loading. */}
-      {txs.length > 0 &&
-        (stage === "verified"
-          ? siteCheck
-            ? signoffField("site_checked", "Site Checked by", "")
-            : signoffField("loading_checked", "Loading Checked by", "")
-          : signoffField(
-              "checked",
-              "Checked by",
-              Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", "),
-            ))}
+      {/* Loading: the photos of the active card, below its table (Site Check: below the scanner) */}
+      {!siteCheck && renderLoadingPhotoCard()}
+
+      {/* Checked by (Loading / Site Checked by) is a column on each item's rows, next to
+          Prepared / Packed by: no single name for the lorry here any more. */}
 
       {/* Submit: unlocks once the lorry is checked; verifies every customer (moves to Verified) */}
       {txs.length > 0 && (
