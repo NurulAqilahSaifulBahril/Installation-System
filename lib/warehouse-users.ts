@@ -59,11 +59,15 @@ export const WAREHOUSE_ROLES = [
   "Sales Agent",
   "Storekeeper",
   "Driver",
+  "Site Supervisor",
 ] as const;
+
+// Who may do Site Check (the Site Checked by names on a Stock Out lorry).
+export const SITE_CHECK_ROLES: readonly string[] = ["Driver", "Site Supervisor"];
 
 // Roles whose people may be added without a name in prod_main (e.g. lorry drivers and store
 // helpers who have no company account): the typed name and phone number are used.
-export const OUTSIDE_PROD_MAIN_ROLES: readonly string[] = ["Driver", "Storekeeper"];
+export const OUTSIDE_PROD_MAIN_ROLES: readonly string[] = ["Driver", "Storekeeper", "Site Supervisor"];
 
 export function toWarehouseUser(row: WarehouseUserRow) {
   return {
@@ -93,4 +97,30 @@ export async function activeWarehouseUserNames(): Promise<string[]> {
     if (name && !seen.has(userNameKey(name))) seen.set(userNameKey(name), name);
   });
   return Array.from(seen.values());
+}
+
+// The active accounts' names, usernames and job roles (Stock Out's name boxes and Site Check).
+export async function activeWarehouseUsersBrief(): Promise<{ name: string; username: string; role: string }[]> {
+  await ensureWarehouseUsersTable();
+  const rows = await queryProxy<{ name: string | null; username: string | null; role: string | null }>(
+    "select name, username, role from public.warehouse_users where is_active and coalesce(trim(name), '') <> '' order by name asc",
+  );
+  return rows.map((row) => ({
+    name: (row.name ?? "").trim().replace(/\s+/g, " "),
+    username: (row.username ?? "").trim(),
+    role: (row.role ?? "").trim(),
+  }));
+}
+
+// The names (and usernames) of the active accounts who may do Site Check, compared loosely.
+export async function siteCheckerKeys(): Promise<Set<string>> {
+  const people = await activeWarehouseUsersBrief();
+  const keys = new Set<string>();
+  people
+    .filter((person) => SITE_CHECK_ROLES.includes(person.role))
+    .forEach((person) => {
+      keys.add(userNameKey(person.name));
+      if (person.username) keys.add(userNameKey(person.username));
+    });
+  return keys;
 }

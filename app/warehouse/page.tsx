@@ -13210,12 +13210,18 @@ function StockOutLorryPage({
   // Prepared / Packed / Checked by may only be changed to a registered account (Admin tab):
   // the names, for the boxes' suggestion list. null = not loaded (the server still checks).
   const [registeredNames, setRegisteredNames] = useState<string[] | null>(null);
+  // Who may be Site Checked by: the accounts whose job role is Driver or Site Supervisor.
+  const [siteCheckers, setSiteCheckers] = useState<{ name: string; username: string }[] | null>(null);
   useEffect(() => {
     let cancelled = false;
     fetch("/api/warehouse/users/names", { credentials: "same-origin", cache: "no-store" })
-      .then(async (res) => (res.ok ? ((await res.json()) as { names?: string[] }) : null))
+      .then(async (res) =>
+        res.ok ? ((await res.json()) as { names?: string[]; siteCheckers?: { name: string; username: string }[] }) : null,
+      )
       .then((data) => {
-        if (!cancelled && data?.names) setRegisteredNames(data.names);
+        if (cancelled) return;
+        if (data?.names) setRegisteredNames(data.names);
+        if (data?.siteCheckers) setSiteCheckers(data.siteCheckers);
       })
       .catch(() => {});
     return () => {
@@ -13231,15 +13237,31 @@ function StockOutLorryPage({
     const key = personKey(value);
     return registeredNames?.find((name) => personKey(name) === key);
   };
+  // A Driver / Site Supervisor matching the name (or username): their name, else undefined.
+  const siteCheckerName = (value: string) => {
+    const key = personKey(value);
+    return siteCheckers?.find((person) => personKey(person.name) === key || (person.username && personKey(person.username) === key))?.name;
+  };
+  const isSiteKey = (key: string) => /^site_checked(:|$)/.test(key);
   // A name box's value / typing / leaving: a registered name (or an empty box) is kept for the
   // lorry; anything else stays a red draft until it matches or the box is left.
   const nameInput = (key: string, shown: string, locked = false) => ({
     value: nameDraft[key] ?? shown,
-    list: locked ? undefined : "registered-account-names",
+    // Site Checked by: only a Driver or Site Supervisor; the other boxes: any registered account.
+    list: locked ? undefined : isSiteKey(key) ? "site-checker-names" : "registered-account-names",
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
       if (locked) return;
       const value = e.target.value;
-      const match = value.trim() === "" ? "" : registeredNames === null ? value : registeredName(value);
+      const match =
+        value.trim() === ""
+          ? ""
+          : isSiteKey(key)
+            ? siteCheckers === null
+              ? value
+              : siteCheckerName(value)
+            : registeredNames === null
+              ? value
+              : registeredName(value);
       if (match === undefined) {
         setNameDraft((prev) => ({ ...prev, [key]: value }));
         return;
@@ -13262,7 +13284,11 @@ function StockOutLorryPage({
   });
   const nameBad = (key: string) => key in nameDraft;
   const nameTitle = (key: string, fallback: string) =>
-    nameBad(key) ? "Not a registered account: pick a name from the list" : fallback;
+    nameBad(key)
+      ? isSiteKey(key)
+        ? "Site Check is done only by a Driver or Site Supervisor: pick a name from the list"
+        : "Not a registered account: pick a name from the list"
+      : fallback;
   // Panel table (replaces scanning panels): "box|<model>" and "loose|<model>" = the Box Qty and
   // Loose Qty typed, saved for the lorry as "panel_plan".
   const [panelPlan, setPanelPlan] = useState<Record<string, string>>({});
@@ -13646,9 +13672,10 @@ function StockOutLorryPage({
         .filter(([, value]) => value.trim() !== "")
         .filter(
           ([key, value]) =>
-            registeredNames === null ||
-            registeredName(value) !== undefined ||
-            personKey(savedSignoffs.current[key] ?? "") === personKey(value),
+            personKey(savedSignoffs.current[key] ?? "") === personKey(value) ||
+            (isSiteKey(key)
+              ? siteCheckers === null || siteCheckerName(value) !== undefined
+              : registeredNames === null || registeredName(value) !== undefined),
         )
         .map(([key, value]) => ({ kind: "signoff" as const, key, value: value.trim().slice(0, 100) }));
       void fetch("/api/warehouse/entries", {
@@ -14231,7 +14258,16 @@ function StockOutLorryPage({
         .map(({ prepared }) => prepared.trim()),
     ),
   );
-  const checkerOk = sameChecker.length === 0;
+  // Site Check is done only by a Driver or Site Supervisor: each row's Site Checked by (typed,
+  // else whoever is signed in and presses Submit). Each row may name a different one.
+  const siteCheckerMissing =
+    siteCheck && siteCheckers !== null
+      ? checkerRows.some(({ row }) => {
+          const checker = signoff[`${checkKey}:${row}`] || signoff[checkKey] || signedInName;
+          return !checker.trim() || siteCheckerName(checker) === undefined;
+        })
+      : false;
+  const checkerOk = sameChecker.length === 0 && !siteCheckerMissing;
 
   // Checked by: one name per row, in a column next to Prepared / Packed by (or beside it when that
   // is a field under the table). Saved for the lorry as "<checkKey>:<row>", where <row> is the
@@ -14916,6 +14952,12 @@ function StockOutLorryPage({
       <datalist id="registered-account-names">
         {(registeredNames ?? []).map((name) => (
           <option key={name} value={name} />
+        ))}
+      </datalist>
+      {/* Site Checked by: Drivers and Site Supervisors only */}
+      <datalist id="site-checker-names">
+        {(siteCheckers ?? []).map((person) => (
+          <option key={person.name} value={person.name} />
         ))}
       </datalist>
 
@@ -15984,6 +16026,11 @@ function StockOutLorryPage({
           {submitError && (
             <span className={styles.note} style={{ color: "#b91c1c", margin: 0 }}>
               {submitError}
+            </span>
+          )}
+          {siteCheck && siteCheckerMissing && notLoaded.length > 0 && (
+            <span className={styles.note} style={{ margin: 0 }}>
+              Site Check is done by a Driver or Site Supervisor: sign in as one, or name one in each Site Checked by.
             </span>
           )}
           {allVerified && stage === "preparing" ? (

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { AuthError } from "@/lib/auth";
 import { requireUser, requireWriter } from "@/lib/warehouse-auth";
 import { queryProxy } from "@/lib/proxy-db";
-import { activeWarehouseUserNames, userNameKey } from "@/lib/warehouse-users";
+import { activeWarehouseUserNames, siteCheckerKeys, userNameKey } from "@/lib/warehouse-users";
 
 export const dynamic = "force-dynamic";
 
@@ -148,6 +148,20 @@ export async function PUT(request: Request) {
             { error: `Not a registered account: ${unknown.join(", ")}. Pick a name from the list.` },
             { status: 400 },
           );
+        }
+        // Site Checked by: only a Driver or a Site Supervisor does Site Check.
+        const siteChanged = changed.filter((entry) => /^site_checked(:|$)/.test(entry.key));
+        if (siteChanged.length > 0) {
+          const allowed = await siteCheckerKeys();
+          const notAllowed = Array.from(
+            new Set(siteChanged.filter((entry) => !allowed.has(userNameKey(entry.value))).map((entry) => entry.value)),
+          );
+          if (notAllowed.length > 0) {
+            return NextResponse.json(
+              { error: `Site Check is done only by a Driver or Site Supervisor: ${notAllowed.join(", ")} is not one.` },
+              { status: 400 },
+            );
+          }
         }
       }
     }

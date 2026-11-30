@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { AuthError } from "@/lib/auth";
 import { requireUser } from "@/lib/warehouse-auth";
-import { activeWarehouseUserNames } from "@/lib/warehouse-users";
+import { activeWarehouseUserNames, activeWarehouseUsersBrief, SITE_CHECK_ROLES } from "@/lib/warehouse-users";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +17,12 @@ export async function GET() {
     return NextResponse.json({ error: message }, { status });
   }
   try {
-    return NextResponse.json({ names: await activeWarehouseUserNames() });
+    const [names, people] = await Promise.all([activeWarehouseUserNames(), activeWarehouseUsersBrief()]);
+    // siteCheckers: who may be Site Checked by (Driver, Site Supervisor), by name and username.
+    const siteCheckers = people
+      .filter((person) => SITE_CHECK_ROLES.includes(person.role))
+      .map((person) => ({ name: person.name, username: person.username }));
+    return NextResponse.json({ names, siteCheckers });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Could not load the names." },

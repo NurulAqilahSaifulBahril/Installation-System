@@ -41,9 +41,9 @@ type AdminUser = {
 };
 
 // Job roles (a label only; page access decides what a user can open). Same list as the server.
-const ROLE_OPTIONS = ["IT Admin", "Warehouse Manager", "Warehouse Assistant", "Sales Agent", "Storekeeper", "Driver"];
+const ROLE_OPTIONS = ["IT Admin", "Warehouse Manager", "Warehouse Assistant", "Sales Agent", "Storekeeper", "Driver", "Site Supervisor"];
 // These roles may be added without a name in prod_main (same rule as the server).
-const OUTSIDE_ROLES = ["Driver", "Storekeeper"];
+const OUTSIDE_ROLES = ["Driver", "Storekeeper", "Site Supervisor"];
 
 function formatTime(iso: string): string {
   const date = new Date(iso);
