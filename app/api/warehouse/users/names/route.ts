@@ -22,7 +22,10 @@ export async function GET() {
     const siteCheckers = people
       .filter((person) => SITE_CHECK_ROLES.includes(person.role))
       .map((person) => ({ name: person.name, username: person.username }));
-    return NextResponse.json({ names, siteCheckers });
+    // accounts: every active account's name and username, so the page can tell whether the
+    // signed-in person (known by username) is one of a table's Checked by names.
+    const accounts = people.map((person) => ({ name: person.name, username: person.username }));
+    return NextResponse.json({ names, siteCheckers, accounts });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Could not load the names." },
