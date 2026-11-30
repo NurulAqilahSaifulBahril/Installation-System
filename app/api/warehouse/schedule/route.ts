@@ -42,6 +42,9 @@ export type WarehouseScheduledJob = {
   batteryText: string;
   // Every invoice item line the scheduling system carries, for the warehouse to sort.
   itemLines: string[];
+  // The Delivery Schedule's own Panel / Inverter / Battery cells for this job's stop, by run date
+  // (only runs that have them). Stock Out uses these for that slot instead of the invoice.
+  stopItemsByDate: Record<string, { panel: string; inverter: string; battery: string }>;
   // The source invoice id: drawings are looked up on demand with it (they are kept
   // out of the job list on purpose, because the links for every invoice are huge).
   sourceId: string;
@@ -106,9 +109,25 @@ export async function GET(request: Request) {
   );
   const runDate = new Map<string, string>();
   const runDates = new Map<string, string[]>();
-  ((ops?.state.deliveryRuns ?? []) as { deliveryDate?: string; jobIds?: string[] }[]).forEach((run) =>
+  const stopItems = new Map<string, Record<string, { panel: string; inverter: string; battery: string }>>();
+  (
+    (ops?.state.deliveryRuns ?? []) as {
+      deliveryDate?: string;
+      jobIds?: string[];
+      stopItems?: Record<string, { panel?: string; inverter?: string; battery?: string }>;
+    }[]
+  ).forEach((run) =>
     (run.jobIds ?? []).forEach((id) => {
       const date = str(run.deliveryDate).slice(0, 10);
+      // The stop's own cells on this run (the first run of the day when a job is on two).
+      const items = run.stopItems?.[id];
+      if (date && items) {
+        const byDate = stopItems.get(id) ?? {};
+        if (!byDate[date]) {
+          byDate[date] = { panel: str(items.panel), inverter: str(items.inverter), battery: str(items.battery) };
+        }
+        stopItems.set(id, byDate);
+      }
       // A job on more than one run: its latest run (used where one date is needed).
       if (date && (!runDate.has(id) || date > runDate.get(id)!)) runDate.set(id, date);
       if (date) runDates.set(id, Array.from(new Set([...(runDates.get(id) ?? []), date])).sort());
@@ -211,6 +230,7 @@ export async function GET(request: Request) {
       inverterText: job.inverterBattery || job.derivedInverterModel || job.inverter,
       batteryText: job.batteryDetails || job.battery,
       sourceId: job.id,
+      stopItemsByDate: stopItems.get(job.id) ?? {},
       commercial: /tariff\s*b/i.test(job.packageType ?? "") || /\bselco\b/i.test(job.customerName),
       itemLines: invoiceLines[job.id]?.length
         ? invoiceLines[job.id]

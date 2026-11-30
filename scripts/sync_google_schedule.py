@@ -577,6 +577,67 @@ def parse_delivery_departure(s):
 
     return d_str, t_str
 
+DELIVERY_NAME_INVOICE = {
+    # "All Best Construction Sdn Bhd" on the sheet is invoice 1008113,
+    # "ALL BEST STEEL CONSTRUCTION SDN. BHD."
+    'ALLBESTCONSTRUCTIONSDNBHD': '1008113',
+}
+
+def match_delivery_stop_fallback(name, phone, jobs):
+    """The job for a delivery stop whose sheet name carries notes the plain
+    name match misses: "Chan Wing (#1010447)", "LIM KING HUAT 1007499",
+    "Ho Lee Kian (Waiting ATAP)", "Chan Cheng Fatt NEED BRING 1 USED PALLET".
+
+    Only a single clear hit counts: an invoice number in the name, else
+    exactly one job whose tag-stripped name is the same (the sheet phone may
+    pick one of several). Names that fit several jobs -- "Mohd Hosaini (No.6)"
+    vs No.6A / 27 / 1, the Tan Shau Lee shop lots -- stay unmatched rather
+    than land on the wrong site, and so do near names ("Hii Hiong Liew 44"
+    is not "Hii Hiong Liew 96").
+    """
+    # Sheet names that differ from the invoice's own (same overrides as the
+    # installation import).
+    inv = DELIVERY_NAME_INVOICE.get(base_person_name(name))
+    m = re.search(r'\b(10\d{5})\b', inv or name or '')
+    if m:
+        hits = [j for j in jobs if m.group(1) in str(j.get('invoice_number') or '')]
+        if len(hits) == 1:
+            return hits[0]
+    s_base = re.sub(r'(NEED|MATERIAL|WIRING|DELIVERY)[A-Z0-9]*$', '', base_person_name(name))
+    if len(s_base) < 6 or re.search(r'\d$', s_base):
+        return None
+    hits = [j for j in jobs if base_person_name(j.get('customer_name') or '') == s_base]
+    if len(hits) > 1:
+        digits = re.sub(r'[^0-9]', '', phone or '')[-8:]
+        if len(digits) >= 7:
+            hits = [
+                j for j in hits
+                if digits in re.sub(r'[^0-9]', '', j.get('delivery_contact_number') or '')
+            ]
+    return hits[0] if len(hits) == 1 else None
+
+def delivery_cell_dates(s):
+    """Every distinct date written in one ETA / installation cell, sorted.
+
+    Only "3 Nov [2026]" and "3/11[/2026]" forms count -- a dash range of
+    times like "Deliver 10-10.30am" is not a date. No year means 2026.
+    """
+    out = set()
+    text = str(s or '')
+    for m in re.finditer(r'\b(\d{1,2})\s+([A-Za-z]{3,9})(?:\s+(\d{2,4}))?\b', text):
+        mw = m.group(2).lower()[:3]
+        if mw in MONTH_MAP and 1 <= int(m.group(1)) <= 31:
+            y = int(m.group(3)) if m.group(3) and len(m.group(3)) in (2, 4) else 2026
+            y = y + 2000 if y < 100 else y
+            out.add(f"{y:04d}-{int(MONTH_MAP[mw]):02d}-{int(m.group(1)):02d}")
+    for m in re.finditer(r'\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b', text):
+        d, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31 and 1 <= mo <= 12:
+            y = int(m.group(3)) if m.group(3) else 2026
+            y = y + 2000 if y < 100 else y
+            out.add(f"{y:04d}-{mo:02d}-{d:02d}")
+    return sorted(out)
+
 def parse_delivery_driver_header(text):
     """Driver name + phone from one run header of the delivery tab.
 
@@ -634,6 +695,13 @@ def parse_delivery_customer_cell(cell_b):
     name_idx = 0
     if (re.match(r'^\[.*\]$', lines[0]) or re.match(r'^pre[- ]?book.*', lines[0], re.I)) and len(lines) > 1:
         name_idx = 1
+    elif lines[0].startswith('[') and ']' not in lines[0]:
+        # A tag that wraps onto the next line ("[ CHANGE TO 4/11" /
+        # "PICK UP ]" / "Leong Chee Wei (ATAP)"): the name follows its "]".
+        close = next((i for i, l in enumerate(lines) if ']' in l), None)
+        if close is not None and close + 1 < len(lines):
+            lines = [' '.join(lines[:close + 1])] + lines[close + 1:]
+            name_idx = 1
 
     raw_name = lines[name_idx]
     clean_name = re.sub(r'[\u2705\u274c\u25b6\ufe0f*【】]', '', raw_name)
@@ -678,7 +746,13 @@ def parse_delivery_stop_items(col_d, col_e, col_f):
 
     groups = {'inverter': [], 'battery': []}
     last = None
+    plus = False
     for raw in str(col_f or '').splitlines():
+        if raw.strip() in ('+', '&'):
+            # The sheet's "+" between two items; kept when both land in the
+            # same column ("4 x SAJ B3 BATTERY" / "+" / "ADD ON 1 X ATS").
+            plus = True
+            continue
         line = re.sub(r'\s+', ' ', raw.replace('✅', '')).strip(' +')
         if not line or not empty(line):
             continue
@@ -690,8 +764,11 @@ def parse_delivery_stop_items(col_d, col_e, col_f):
                 continue
             # "ADD ON 1 X ATS" etc.: its own line, with the item above it.
             kind = last
+        if plus and groups[kind]:
+            groups[kind].append('+')
         groups[kind].append(line)
         last = kind
+        plus = False
     return {
         'panel': panel,
         'inverter': '\n'.join(groups['inverter']),
@@ -1665,6 +1742,7 @@ def sync_schedule():
 
     delivery_runs_to_save = []
     delivery_job_updates = {}
+    unmatched_stops = []
 
     for idx, r in enumerate(del_runs):
         matched_job_ids = []
@@ -1698,25 +1776,60 @@ def sync_schedule():
                         abs(len(normalize(j.get('customer_name') or '')) - len(n)),
                     ))
                 matched_job = cands[0] if cands else None
+            if not matched_job:
+                matched_job = match_delivery_stop_fallback(name, c.get('phone') or '', ops_jobs)
             if matched_job:
                 jid = matched_job['id']
                 matched_job_ids.append(jid)
                 # This trip's own Panel / Inverter / Battery cells, so a
                 # battery-only stop does not show the invoice's panels.
-                stop_items[jid] = c['items']
+                # Its own ETA (col I) and installation date (col J) too: a
+                # customer on two runs (Law Maw Siong: panels 6 Nov, battery
+                # 3 Dec) must not show one run's dates on the other. Col J is
+                # only a date when it parses as one -- the loose rows above
+                # the first week header put the team ("Team 5") there and
+                # have no installation date at all.
+                eta_d, eta_t = parse_delivery_departure(c['eta'])
+                inst_d, inst_t = parse_delivery_departure(c['instDate'])
+                # A multi-day install ("3 Nov 2026 Tue - 5 Nov 2026 Thurs
+                # (3 days)", "6 Nov and 7 Nov") keeps its last day; an ETA cell
+                # with a second date ("21 Nov @4pm / 23 Nov @8am") keeps the
+                # sheet's full text as a note instead of dropping the second.
+                inst_days = delivery_cell_dates(c['instDate'])
+                eta_days = delivery_cell_dates(c['eta'])
+                stop_items[jid] = {
+                    **c['items'],
+                    'etaDate': eta_d or '',
+                    'etaTime': (eta_t or '') if eta_d else '',
+                    'etaNote': ' / '.join(
+                        l.strip() for l in c['eta'].splitlines() if l.strip()
+                    ) if len(eta_days) > 1 else '',
+                    'installDate': inst_d or '',
+                    'installTime': (inst_t or '') if inst_d else '',
+                    'installEndDate': inst_days[-1] if len(inst_days) > 1 and inst_d and inst_days[-1] > inst_d else '',
+                }
                 
                 final_remark = c['remark']
                 if c['extraStock']:
                     final_remark = f"{final_remark}\n{c['extraStock']}".strip() if final_remark else c['extraStock']
-                
-                eta_d, eta_t = parse_delivery_departure(c['eta'])
-                
+                # This trip's own remark, blank when the sheet has none: Lim Soon
+                # Loo's 28 Nov battery stop has no notes, but the job-wide
+                # stock_details kept his earlier run's col-M stock list. An
+                # "[ INSTALL BATTERY ]" label above the name is the job type,
+                # not a remark (the Panel / Inverter / Battery cells show it).
+                stop_items[jid]['remark'] = '\n'.join(
+                    l for l in (final_remark or '').splitlines()
+                    if l.strip() and not re.match(r'^\[\s*INSTALL\b[^\]]*\]$', l.strip(), re.I)
+                )
+
                 delivery_job_updates[jid] = {
                     'stock_details': final_remark or '',
                     'arrival_date': eta_d or r['deliveryDate'],
                     'arrival_time': eta_t or r['departureTime']
                 }
-                
+            else:
+                unmatched_stops.append(f"row {c['row']}: {name}")
+
         if matched_job_ids:
             run_obj = {
                 'id': f"del-{r['deliveryDate'].replace('-', '')}-{idx+1}",
@@ -1737,6 +1850,9 @@ def sync_schedule():
             }
             delivery_runs_to_save.append(run_obj)
 
+    print(f"Unmatched delivery stops (not shown): {len(unmatched_stops)}")
+    for u in unmatched_stops:
+        print(f"  - {u}")
     print(f"Constructed {len(delivery_runs_to_save)} delivery runs with {sum(len(r['jobIds']) for r in delivery_runs_to_save)} jobs.")
 
     # Save deliveryRuns into public.installation_ops_state

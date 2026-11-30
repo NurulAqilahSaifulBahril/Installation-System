@@ -8502,6 +8502,23 @@ tbody tr:nth-child(2) .rti-customer-popover::after,
   gap: 4px;
 }
 
+/* Delivery Schedule: Panel / Inverter / Battery centred. */
+th.rti-stop-item-th,
+td.rti-stop-item-cell,
+td.rti-stop-item-cell .rti-cell-textarea {
+  text-align: center;
+}
+
+/* The sheet's whole ETA cell when it names more than one date. */
+.rti-eta-note {
+  max-width: 150px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: inherit;
+  opacity: 0.75;
+  white-space: normal;
+}
+
 .rti-eta-box,
 .rti-eta-date-row {
   display: inline-flex;

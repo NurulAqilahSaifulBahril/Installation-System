@@ -16,6 +16,7 @@ import { TrainingVideo, trainingHidden } from "./TrainingVideo";
 const SHOW_LORRY_TIMELINE = false;
 import { PvDrawingImage } from "./PvDrawingImage";
 import { DateNav } from "./DateNav";
+import { Calendar, Clock3, MapPin } from "lucide-react";
 import { classifyInvoiceLines, parseCountedItem } from "./invoice-lines";
 import { estimateMounting, ROOF_OPTIONS, type MountingSystemId, type Orientation, type RoofType } from "./mounting-estimate";
 import { FormEvent, Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from "react";
@@ -605,10 +606,18 @@ type ScheduledJobPayload = {
   inverterText: string;
   batteryText: string;
   itemLines?: string[];
+  // The Delivery Schedule's own Panel / Inverter / Battery cells for the job's stop, by run date.
+  stopItemsByDate?: Record<string, { panel: string; inverter: string; battery: string }>;
   sourceId?: string;
   phase?: string;
   commercial?: boolean;
 };
+
+// Electrical Item (and its card) goes with every customer, except a slot that only delivers
+// batteries (see liveStockOutRows).
+function needsElectrical(tx: StockTransaction): boolean {
+  return !tx.schedule?.unitsOnly;
+}
 
 function txLines(tx: StockTransaction): StockOutLine[] {
   return (
@@ -865,6 +874,17 @@ function testPreparedBy(tx: StockTransaction): Record<string, string> {
 // TEST ONLY: a dummy lorry plate for CHEOK GEOK LIAN's job (not saved).
 const DUMMY_LORRY_PLATE = "JMG 8811";
 
+// Stock Out customer names, each word capitalised ("LIM SOON LOO" -> "Lim Soon Loo"); tags in
+// brackets stay as they are ("(ATAP)").
+function customerDisplayName(name: string): string {
+  return name
+    .split(/(\([^)]*\))/)
+    .map((part) => (part.startsWith("(") ? part : titleWords(part)))
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
   const rows: StockTransaction[] = [];
   jobs.forEach((job) => {
@@ -893,7 +913,7 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
     const schedule: StockOutScheduleData = {
       live: true,
       jobId: job.jobId,
-      customerName: job.customerName,
+      customerName: customerDisplayName(job.customerName),
       customerPhone: job.customerPhone || undefined,
       customerAddress: job.address || undefined,
       scheduledDate: job.installationDate,
@@ -958,9 +978,74 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
     // Electrical items as the invoice names them. When it names none, nothing stands in: the
     // Electrical Item tab's list is filled in instead.
     ofGroup("electrical").forEach((item) => lines.push({ category: "electrical", model: item.name, qty: null, serialised: false }));
+    // Panel / Inverter / Battery for a slot: the Delivery Schedule's own cells for the job's stop
+    // on that run ("12 Jinko 650W", "1 X R6-5K-T2", "1 x SAJ B3-16.0-LV BATTERY"); an empty cell
+    // means none on that lorry. A slot without its own cells keeps the invoice's.
+    const stopLinesOf = (items: { panel: string; inverter: string; battery: string }): StockOutLine[] => {
+      const out: StockOutLine[] = [];
+      const add = (category: "panel" | "inverter" | "battery", text: string, code: string) =>
+        (text || "")
+          .split("\n")
+          .map((line) => line.trim())
+          // "+" between items and "ADD ON" before one are only wording.
+          .map((line) => line.replace(/^(\+\s*)?add[\s-]*on\s*/i, "").trim())
+          .filter((line) => /[a-z0-9]/i.test(line) && !notReal(line))
+          .forEach((line, n) => {
+            const parsed = parseCountedItem(line);
+            // An add-on written in the cell that is not this cell's kind of unit (e.g. "ADD ON
+            // 1 X ATS" under Battery) goes with the electrical / mounting items instead.
+            const group = classifyInvoiceLines([line])[0]?.group;
+            if (group === "electrical" || group === "mounting") {
+              out.push({ category: group, model: parsed.name || line, qty: null, serialised: false });
+              return;
+            }
+            out.push({
+              category,
+              model: parsed.name || line,
+              qty: parsed.qty ?? (category === "panel" ? panelQty || null : 1),
+              serialised: true,
+              serialCode: category === "panel" && n === 0 ? `SN-${job.jobId}-PNL` : `SN-${job.jobId}-${code}${n + 1}`,
+            });
+          });
+      add("panel", items.panel, "PNL");
+      add("inverter", items.inverter, "INV");
+      add("battery", items.battery, "BAT");
+      return out;
+    };
+    const stopItems = job.stopItemsByDate ?? {};
+    const slotDays = job.slotDates?.length ? job.slotDates : job.slotDate ? [job.slotDate] : [];
+    const usesStopItems = slotDays.some((day) => stopItems[day]);
+    // One Stock Out row per slot when the Delivery Schedule sets the items per stop (a job on two
+    // lorries carries different items on each); else one row for the job, as before.
+    const slots: { day: string | null; lines: StockOutLine[]; unitsOnly: boolean }[] = usesStopItems
+      ? slotDays.map((day) => {
+          const items = stopItems[day];
+          if (!items) return { day, lines, unitsOnly: false };
+          const units = stopLinesOf(items);
+          // Only batteries on this stop: nothing to mount or wire from this lorry.
+          const unitsOnly = units.length > 0 && units.every((line) => line.serialised && line.category === "battery");
+          const hasPanels = units.some((line) => line.category === "panel");
+          const bulk = lines.filter(
+            (line) => !line.serialised && !unitsOnly && (line.category !== "mounting" || hasPanels),
+          );
+          return { day, lines: [...units, ...bulk], unitsOnly };
+        })
+      : [{ day: null, lines, unitsOnly: false }];
+    slots.forEach((slot, slotIndex) => {
+    const lines = slot.lines.length > 0 ? slot.lines : [{ category: "mounting", model: "Mounting structure", qty: null, serialised: false } as StockOutLine];
+    const rowSchedule: StockOutScheduleData =
+      slot.day === null
+        ? schedule
+        : {
+            ...schedule,
+            slotDate: slot.day,
+            slotDates: [slot.day],
+            ...(slot.unitsOnly ? { unitsOnly: true, commercial: false } : {}),
+          };
     const first = lines[0];
     rows.push({
-      id: `live-${job.jobId}`,
+      // The first slot keeps the job's own id; another slot of the same job gets "@<day>".
+      id: slotIndex === 0 ? `live-${job.jobId}` : `live-${job.jobId}@${slot.day}`,
       time: job.installationDate,
       type: "out",
       category: first.category as StockTransaction["category"],
@@ -969,14 +1054,15 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
       qty: lines.filter((line) => line.serialised).reduce((sum, line) => sum + (line.qty ?? 0), 0),
       warehouse: "JB",
       reference: job.jobId,
-      party: job.customerName,
+      party: customerDisplayName(job.customerName),
       // TEST ONLY: jobs on TEST_VERIFIED_DATE count as Verified.
       status:
         (job.installationDate === TEST_VERIFIED_DATE && !TEST_PREPARING_JOBS.has(job.jobId)) || job.jobId in TEST_LOADING_PREPARING
           ? "Verified"
           : "To Verify",
-      schedule,
+      schedule: rowSchedule,
       lines,
+    });
     });
   });
   return rows;
@@ -1023,7 +1109,7 @@ function extraStockOutRow(record: ExtraStockOutRecord, jobRows: StockTransaction
     // Scanned on the New Stock Out form: the verification page starts with these filled in.
     serials: serialised(line.category) && line.serials?.length ? line.serials : undefined,
   }));
-  const customer = job?.party || record.customerName || (record.linkedJob ? `Job ${record.linkedJob}` : "No job");
+  const customer = job?.party || (record.customerName ? customerDisplayName(record.customerName) : "") || (record.linkedJob ? `Job ${record.linkedJob}` : "No job");
   const schedule: StockOutScheduleData = job?.schedule
     ? { ...job.schedule, jobId: record.ref }
     : {
@@ -2136,6 +2222,7 @@ function Dashboard({
       )}
       <StockOutLorryPage
         signedInName={username}
+        isAdmin={isAdmin}
         preparerNames={preparerNamesOf(verifications, [
           stockOutLorryKey(outLorryView.day, outLorryView.driver, outLorryView.plate, outLorryView.runId),
           ...outLorryView.txIds.map((id) => transactions.find((t) => t.id === id)?.reference ?? ""),
@@ -2702,6 +2789,8 @@ type EtaInfo = {
   driver: string;
   lorry: string;
   runId: string;
+  // The customer's place on its run (0 = first stop), as listed on the Delivery Schedule.
+  stop: number;
 };
 // byInvoiceDay / byNameDay: the same for one run day ("<key>|<YYYY-MM-DD>"), for a job on more
 // than one run.
@@ -2718,7 +2807,7 @@ function buildEtaLookup(runs: TimelineRun[]): EtaLookup {
   const byNameDay: Record<string, EtaInfo> = {};
   // Runs come oldest first, so a later run overwrites an earlier one.
   runs.forEach((run) =>
-    run.customers.forEach((c) => {
+    run.customers.forEach((c, stop) => {
       const info: EtaInfo = {
         date: c.etaDate,
         time: c.etaTime,
@@ -2730,6 +2819,7 @@ function buildEtaLookup(runs: TimelineRun[]): EtaLookup {
         driver: run.deliveryPic,
         lorry: run.plateNumber ?? "",
         runId: run.id,
+        stop,
       };
       const key = c.invoice.replace(/\D/g, "");
       if (key) {
@@ -2759,7 +2849,7 @@ function lookupEta(lookup: EtaLookup, tx: StockTransaction, day?: string): EtaIn
   if (testDay) {
     return info
       ? { ...info, slotDate: testDay }
-      : { date: "", time: "", installDate: "", installTime: "", slotDate: testDay, slotTime: "", driver: "", lorry: "", runId: "" };
+      : { date: "", time: "", installDate: "", installTime: "", slotDate: testDay, slotTime: "", driver: "", lorry: "", runId: "", stop: Number.MAX_SAFE_INTEGER };
   }
   return info;
 }
@@ -6267,12 +6357,6 @@ function StockOutVerificationPage({
                 Still to scan on site: {siteLeft.join(", ")}.
               </span>
             )}
-            {siteSameChecker.length > 0 && (
-              <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
-                Checked by must be a different person from Prepared / Packed by ({siteSameChecker.join(", ")}). Ask another
-                person to sign in and submit.
-              </span>
-            )}
             <button
               className={`${styles.btnActionPrimary} ${
                 siteAllDone && siteSameChecker.length === 0 ? styles.btnSubmitReady : styles.btnSubmitHidden
@@ -8467,6 +8551,13 @@ function HomeTab({
   const lorryOf = (tx: StockTransaction) => lorryByJob[tx.reference]?.plate || etaOf(tx)?.lorry || "";
   const driverGroupKey = (tx: StockTransaction) =>
     tx.type === "out" ? `${etaOf(tx)?.runId ?? ""}|${driverOf(tx).trim().toUpperCase()}|${lorryOf(tx).trim().toUpperCase()}` : "";
+  // A lorry's customers in the order of their stops on the Delivery Schedule run (a customer not
+  // found on it goes last; ties keep their order).
+  const byStop = (list: StockTransaction[]) =>
+    list
+      .map((tx, i) => ({ tx, i, stop: etaOf(tx)?.stop ?? Number.MAX_SAFE_INTEGER }))
+      .sort((a, b) => a.stop - b.stop || a.i - b.i)
+      .map((x) => x.tx);
   // Loading page: the table is split by driver. Each driver's customers sit together (drivers in
   // the order their first customer appears, rows keep their order inside); Stock Transfers last.
   const groupedTx = (() => {
@@ -8486,7 +8577,7 @@ function HomeTab({
       }
       groups.get(key)!.push(tx);
     });
-    return [...order.flatMap((key) => groups.get(key) ?? []), ...transfers];
+    return [...order.flatMap((key) => byStop(groups.get(key) ?? [])), ...transfers];
   })();
   // Loading page and Stock Out › Preparing / Verified: one row per lorry (driver group), no
   // customer rows. Its slot is the earliest of its customers' slots on the Delivery Schedule.
@@ -8501,6 +8592,7 @@ function HomeTab({
       else rows.push({ key, driver: driverOf(tx), plate: lorryOf(tx), txs: [tx] });
     });
     return rows.map((row) => {
+      row.txs = byStop(row.txs);
       const slots = row.txs
         .map((tx) => etaOf(tx))
         .filter((eta): eta is NonNullable<typeof eta> => Boolean(eta?.slotDate))
@@ -8534,10 +8626,20 @@ function HomeTab({
   // Warehouse-filtered transactions for weekly summary
   const whTx = useMemo(() => {
     // Same day as the list (Stock Out: slot date), so the day's report matches the list.
-    return transactions.filter((tx) => {
-      if (!rowDays(tx).includes(selectedDay)) return false;
-      return txInWarehouse(tx, whFilter);
-    });
+    // Stock Out: by lorry (departure time, then run), each lorry's customers in stop order, as on
+    // the Delivery Schedule.
+    const sortKey = (tx: StockTransaction) => {
+      const eta = etaOf(tx);
+      return eta ? `${eta.slotTime}|${eta.runId}|${String(eta.stop).padStart(4, "0")}` : "~";
+    };
+    return transactions
+      .filter((tx) => {
+        if (!rowDays(tx).includes(selectedDay)) return false;
+        return txInWarehouse(tx, whFilter);
+      })
+      .map((tx, i) => ({ tx, i, key: tx.type === "out" ? sortKey(tx) : "~" }))
+      .sort((a, b) => a.key.localeCompare(b.key) || a.i - b.i)
+      .map((x) => x.tx);
     // rowDay changes with the Delivery Schedule lookup and the page type.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transactions, whFilter, selectedDay, etaLookup, txType, loadingOnly]);
@@ -8776,7 +8878,7 @@ function HomeTab({
         verifiedOut.forEach((t) => {
           const lines = txLines(t).filter((line) => line.category === def.id);
           // Every install needs electrical items, even when the invoice names none.
-          if (lines.length === 0 && def.id !== "electrical") return;
+          if (lines.length === 0 && (def.id !== "electrical" || !needsElectrical(t))) return;
           jobs += 1;
           units += lines.reduce((sum, line) => sum + (line.qty ?? 0), 0);
         });
@@ -8825,7 +8927,7 @@ function HomeTab({
       let jobs = 0;
       outRows.forEach((t) => {
         const lines = txLines(t).filter((line) => line.category === def.id);
-        if (lines.length === 0 && def.id !== "electrical") return;
+        if (lines.length === 0 && (def.id !== "electrical" || !needsElectrical(t))) return;
         jobs += 1;
         units += lines.reduce((sum, line) => sum + (line.qty ?? 0), 0);
       });
@@ -11678,6 +11780,15 @@ type DeliveryCustomerPayload = {
   installDate: string;
   installTime: string;
   team: string;
+  // Installation Date hover card (as on the Scheduling system).
+  teamTitle?: string;
+  proposedSlot?: string;
+  installTeam?: string;
+  wiringTeam?: string;
+  supervisor?: string;
+  // ETA typed for this stop (else it follows the run, shown lighter).
+  etaDateSet?: boolean;
+  etaTimeSet?: boolean;
   teamClass: string;
   remark: string;
   atap: boolean;
@@ -11816,10 +11927,8 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
         <div className="table-wrap rti-team unified-team-table delivery-schedule-table">
           <table>
             <colgroup>
+              {/* Same columns, in the same order, as the Scheduling system's Delivery Schedule */}
               <col className="rti-col-date" />
-              {/* Installation Date right after Slot: the table is wider than the page, so a
-                  column at the far right is out of view */}
-              <col className="rti-col-inst-date" />
               <col className="rti-col-customer" />
               <col className="rti-col-address" />
               <col className="rti-col-agent" />
@@ -11828,6 +11937,7 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
               <col className="rti-col-inverter" />
               <col className="rti-col-battery" />
               <col className="rti-col-eta" />
+              <col className="rti-col-inst-date" />
               <col className="rti-col-scheduling-team" />
               <col className="rti-col-remark" />
             </colgroup>
@@ -11881,7 +11991,6 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                   </tr>
                   <tr className={`schedule-column-headers${run.isWarehouse ? " is-warehouse-headers" : ""}`}>
                     <th>Slot</th>
-                    <th className="rti-th-darker">Installation Date</th>
                     <th>Customer</th>
                     <th>Address</th>
                     <th>Agent</th>
@@ -11890,6 +11999,7 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                     <th>Inverter</th>
                     <th>Battery</th>
                     <th className="rti-th-darker">ETA</th>
+                    <th className="rti-th-darker">Installation Date</th>
                     <th>Scheduling Team</th>
                     <th>Remark</th>
                   </tr>
@@ -11913,21 +12023,8 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                         <td className="rti-date">
                           <strong>{run.deliveryDate ? arrLong(run.deliveryDate) : "—"}</strong>
                           <div className="rti-slot-time-wrap">
-                            <span className="rti-slot-time-icon" aria-hidden="true">🕒</span>
+                            <Clock3 size={11} className="rti-slot-time-icon" aria-hidden="true" />
                             <input type="text" readOnly className="rti-slot-time-input" value={run.departureTime} aria-label="Run departure time" />
-                          </div>
-                        </td>
-                        <td className="rti-installation-date-cell">
-                          <div className="rti-inst-date-wrap">
-                            <div className={`rti-inst-date-tag ${c.installDate ? "" : "is-unassigned"}`}>
-                              <span className="rti-inst-date-text">
-                                {c.installDate
-                                  ? `${arrLong(c.installDate)}${instTime ? ` @ ${instTime}` : ""}`
-                                  : warehouseRow
-                                    ? "N/A"
-                                    : "Unassigned"}
-                              </span>
-                            </div>
                           </div>
                         </td>
                         <td>
@@ -11935,8 +12032,14 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                             <span className={`rti-name${warehouseRow ? " rti-warehouse-name" : ""}`} title={c.phone ? `Phone: ${c.phone}` : undefined}>
                               {warehouseRow ? c.name : titleWords(c.name.replace(/\(ATAP\)/gi, "").replace(/\s+/g, " "))}
                             </span>
+                            {/* Phone on hover, as on the Scheduling system */}
+                            <div className="rti-customer-popover" role="tooltip">
+                              <div className="rti-customer-popover-row">
+                                <span className="rti-customer-popover-label">Phone:</span>
+                                <span className="rti-customer-popover-val">{c.phone || "–"}</span>
+                              </div>
+                            </div>
                             {c.invoice && <span className="rti-muted rti-invoice">{c.invoice}</span>}
-                            {c.atap && <span className="rti-tag is-roof">ATAP</span>}
                             {c.battery && <span className="rti-tag is-battery">Battery</span>}
                             {c.ev && <span className="rti-tag is-ev">EV</span>}
                           </div>
@@ -11950,7 +12053,8 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                               rel="noreferrer"
                               title="Open address in Google Maps"
                             >
-                              📍 {warehouseRow ? c.address : titleWords(c.address)}
+                              <MapPin size={13} style={{ flexShrink: 0, marginTop: "2px" }} />
+                              {warehouseRow ? c.address : titleWords(c.address)}
                             </a>
                           ) : (
                             <span className="run-field-readout is-empty">—</span>
@@ -11971,10 +12075,62 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                         <td className="rti-date rti-eta-cell">
                           <div className="rti-eta-container">
                             <div className="rti-eta-box">
-                              <input type="date" readOnly className="rti-eta-input is-set" value={c.etaDate} aria-label="Estimated arrival date" />
+                              <Calendar size={11} className="rti-eta-icon" />
+                              <input
+                                type="date"
+                                readOnly
+                                className={`rti-eta-input ${c.etaDateSet === false ? "is-inherited" : "is-set"}`}
+                                value={c.etaDate}
+                                aria-label="Estimated arrival date"
+                                title={c.etaDateSet === false ? "Same as the run date" : "Estimated arrival date"}
+                              />
                             </div>
                             <div className="rti-eta-box">
-                              <input type="text" readOnly className="rti-eta-input is-set" value={c.etaTime} aria-label="Estimated arrival time" />
+                              <Clock3 size={11} className="rti-eta-icon" />
+                              <input
+                                type="text"
+                                readOnly
+                                className={`rti-eta-input ${c.etaTimeSet === false ? "is-inherited" : "is-set"}`}
+                                value={c.etaTime}
+                                aria-label="Estimated arrival time"
+                                title={c.etaTimeSet === false ? "Same as the run departure time" : "Estimated arrival time"}
+                              />
+                            </div>
+                          </div>
+                        </td>
+                        {/* Installation Date, with the teams on hover (as on the Scheduling system) */}
+                        <td className="rti-installation-date-cell">
+                          <div className="rti-inst-date-wrap">
+                            <div className={`rti-inst-date-tag ${c.installDate ? "" : "is-unassigned"}`}>
+                              <Calendar size={12} />
+                              <span className="rti-inst-date-text">
+                                {c.installDate
+                                  ? `${arrLong(c.installDate)}${instTime ? ` @ ${instTime}` : ""}`
+                                  : warehouseRow
+                                    ? "N/A"
+                                    : "Unassigned"}
+                              </span>
+                            </div>
+                            <div className={`rti-inst-team-popover ${c.teamClass}`} role="tooltip">
+                              <div className="rti-inst-popover-title">{c.teamTitle || "Installation Assignment"}</div>
+                              {c.proposedSlot && (
+                                <div className="rti-inst-popover-row">
+                                  <span className="rti-inst-popover-label">Status:</span>
+                                  <span className="rti-inst-popover-val">Propose to Install ({c.proposedSlot})</span>
+                                </div>
+                              )}
+                              <div className="rti-inst-popover-row">
+                                <span className="rti-inst-popover-label">Installation team:</span>
+                                <span className="rti-inst-popover-val">{c.installTeam || "–"}</span>
+                              </div>
+                              <div className="rti-inst-popover-row">
+                                <span className="rti-inst-popover-label">Wiring team:</span>
+                                <span className="rti-inst-popover-val">{c.wiringTeam || "–"}</span>
+                              </div>
+                              <div className="rti-inst-popover-row">
+                                <span className="rti-inst-popover-label">Site supervisor:</span>
+                                <span className="rti-inst-popover-val">{c.supervisor || "–"}</span>
+                              </div>
                             </div>
                           </div>
                         </td>
@@ -12152,14 +12308,14 @@ function LorryLoadingPage({
     let jobs = 0;
     txs.forEach((tx) => {
       const lines = txLines(tx).filter((line) => line.category === def.id);
-      if (lines.length === 0 && def.id !== "electrical") return;
+      if (lines.length === 0 && (def.id !== "electrical" || !needsElectrical(tx))) return;
       jobs += 1;
       units += lines.reduce((sum, line) => sum + (line.qty ?? 0), 0);
     });
     return { ...def, count: def.bulk ? jobs : units, unit: def.bulk ? (jobs === 1 ? "set" : "sets") : units === 1 ? "unit" : "units" };
   });
   const hasItem = (tx: StockTransaction, id: string) =>
-    id === "electrical" || txLines(tx).some((line) => line.category === id);
+    (id === "electrical" && needsElectrical(tx)) || txLines(tx).some((line) => line.category === id);
   const shownTxs = itemPick === "all" ? txs : txs.filter((tx) => hasItem(tx, itemPick));
 
   // Lorry photos: one per item card, saved for this lorry (day, driver, plate). Tapping a card
@@ -12488,12 +12644,6 @@ function LorryLoadingPage({
               {submitError}
             </span>
           )}
-          {!allLoaded && sameCheckerNames([signedInName], preparerNames).length > 0 && (
-            <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
-              Checked by must be a different person from Prepared / Packed by (
-              {sameCheckerNames([signedInName], preparerNames).join(", ")}). Ask another person to sign in and submit.
-            </span>
-          )}
           {allLoaded ? (
             <button className={`${styles.btnActionPrimary} ${styles.btnSubmitDone}`} type="button" disabled>
               ✓ Submitted
@@ -12673,10 +12823,132 @@ function panelPlanLoad(plan: Record<string, string>, group: PanelLoadGroup) {
   return { box, loose, loaded, short: Math.max(0, group.total - loaded), spare: Math.max(0, loaded - group.total) };
 }
 
+// Inverters / batteries on Stock Out › Preparing: a checklist table like the panels' (no
+// scanning), one row per model with the Qty loaded ("<cat>|<model>", saved as "unit_plan").
+function unitLoadGroups(txs: StockTransaction[], cat: "inverter" | "battery"): PanelLoadGroup[] {
+  const groups = new Map<string, PanelLoadGroup>();
+  txs.forEach((tx) => {
+    const name = tx.schedule?.customerName ?? tx.party;
+    txLines(tx)
+      .filter((line) => line.serialised && line.category === cat && (line.qty ?? 0) > 0)
+      .forEach((line) => {
+        const model = (line.model || (cat === "inverter" ? "Inverter" : "Battery")).trim();
+        const group = groups.get(model) ?? { model, total: 0, customers: [] };
+        group.total += line.qty ?? 0;
+        const cust = group.customers.find((c) => c.name === name);
+        if (cust) cust.qty += line.qty ?? 0;
+        else group.customers.push({ name, qty: line.qty ?? 0 });
+        groups.set(model, group);
+      });
+  });
+  return Array.from(groups.values());
+}
+
+// One inverter / battery model's load: the saved Qty loaded, else what the invoices need.
+function unitPlanLoad(plan: Record<string, string>, cat: string, group: PanelLoadGroup) {
+  const value = plan[`${cat}|${group.model}`];
+  const loaded = value === undefined ? group.total : Math.max(0, Math.round(Number(value) || 0));
+  return { loaded, short: Math.max(0, group.total - loaded), spare: Math.max(0, loaded - group.total) };
+}
+
 function stockOutLorryKey(day: string, driver: string, plate: string, runId?: string): string {
   const d = driver.trim().toUpperCase();
   const p = plate.trim().toUpperCase();
   return (!d && !p && runId ? `lorry:${day}|||${runId}` : `lorry:${day}|${d}|${p}`).slice(0, 100);
+}
+
+// An "i" next to Prepared / Packed / Checked by: hover (or tap, on phones) for the rule.
+const SIGNOFF_RULE = "Checked by must be a different person from Prepared / Packed by.";
+// note: a second line (Loading Checked by: who may still edit the names).
+// The pop-up is fixed to the screen beside the ⓘ (not inside the table's scroll box), so it shows
+// in full without scrolling: below the ⓘ, or above it near the bottom of the screen.
+function SignoffInfo({ note }: { note?: string }) {
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
+  const open = pos !== null;
+  const text = note ? `${SIGNOFF_RULE} ${note}` : SIGNOFF_RULE;
+  // Closes when the page or a table scrolls, or the window is resized (it would drift).
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setPos(null);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+  return (
+    <span style={{ position: "relative", display: "inline-block", marginLeft: "2px", verticalAlign: "top", top: "-5px" }}>
+      <button
+        type="button"
+        aria-label={text}
+        title={text}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (open) {
+            setPos(null);
+            return;
+          }
+          const r = e.currentTarget.getBoundingClientRect();
+          const width = 180;
+          const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+          // Room below for the box (about 70px)? Else open above the ⓘ.
+          setPos(
+            window.innerHeight - r.bottom > 80
+              ? { left, top: r.bottom + 4 }
+              : { left, bottom: window.innerHeight - r.top + 4 },
+          );
+        }}
+        onBlur={() => setPos(null)}
+        style={{
+          width: "11px",
+          height: "11px",
+          padding: 0,
+          border: "1px solid currentColor",
+          borderRadius: "50%",
+          background: "transparent",
+          color: "inherit",
+          fontSize: "8px",
+          fontWeight: 700,
+          fontStyle: "normal",
+          fontFamily: "Arial, sans-serif",
+          lineHeight: "9px",
+          textAlign: "center",
+          cursor: "default",
+        }}
+      >
+        i
+      </button>
+      {open && (
+        <span
+          role="tooltip"
+          style={{
+            position: "fixed",
+            left: pos.left,
+            top: pos.top,
+            bottom: pos.bottom,
+            zIndex: 1000,
+            width: "180px",
+            padding: "5px 7px",
+            borderRadius: "6px",
+            background: "#0f172a",
+            color: "#fff",
+            fontSize: "9.5px",
+            fontWeight: 500,
+            fontStyle: "normal",
+            lineHeight: 1.4,
+            textAlign: "left",
+            whiteSpace: "normal",
+            boxShadow: "0 4px 12px rgba(0,0,0,0.2)",
+          }}
+        >
+          {SIGNOFF_RULE}
+          {note && <span style={{ display: "block", marginTop: "4px" }}>{note}</span>}
+        </span>
+      )}
+    </span>
+  );
 }
 
 function StockOutLorryPage({
@@ -12696,7 +12968,11 @@ function StockOutLorryPage({
   onOpenReport,
   signedInName = "",
   preparerNames = [],
+  isAdmin = false,
 }: {
+  // Admin: on Loading, Preparing's names (Prepared / Packed / Checked by) can still be edited
+  // until Loading's Submit.
+  isAdmin?: boolean;
   // The day's Stock Out Report (opened on the Stock Out list).
   onOpenReport?: () => void;
   // Who is signed in (presses Submit, so is the checker).
@@ -12877,7 +13153,9 @@ function StockOutLorryPage({
         const pendingNeed = need - doneVerified;
         return { ...def, count: need, sub: `${doneVerified + (pendingNeed - left)} scanned` };
       }
-      const withItem = list.filter((tx) => def.id === "electrical" || txLines(tx).some((line) => line.category === def.id));
+      const withItem = list.filter(
+        (tx) => (def.id === "electrical" && needsElectrical(tx)) || txLines(tx).some((line) => line.category === def.id),
+      );
       const entered = withItem.reduce((sum, tx) => sum + bulkCountOf(tx, def.id as "mounting" | "electrical"), 0);
       return { ...def, count: withItem.length, sub: `${entered} item count` };
     });
@@ -12885,7 +13163,9 @@ function StockOutLorryPage({
   const lorryCards = cardsFor(txs);
   const itemCards = pickedCustomer ? cardsFor([pickedCustomer]) : lorryCards;
   const hasItem = (tx: StockTransaction, id: string) =>
-    id === "commercial" ? !!tx.schedule?.commercial : id === "electrical" || txLines(tx).some((line) => line.category === id);
+    id === "commercial"
+      ? !!tx.schedule?.commercial
+      : (id === "electrical" && needsElectrical(tx)) || txLines(tx).some((line) => line.category === id);
   const shownTxs = itemPick === "all" ? txs : txs.filter((tx) => hasItem(tx, itemPick));
   const pickedSerial = itemPick === "panel" || itemPick === "inverter" || itemPick === "battery";
   const pickedBulk = itemPick === "mounting" || itemPick === "electrical" || itemPick === "commercial";
@@ -12938,10 +13218,69 @@ function StockOutLorryPage({
   // Names typed over who packed / prepared / checked the lorry (key: mounting_rail,
   // mounting_hook, electrical, commercial, checked). Empty = the recorded name.
   const [signoff, setSignoff] = useState<Record<string, string>>({});
+  // Prepared / Packed / Checked by may only be changed to a registered account (Admin tab):
+  // the names, for the boxes' suggestion list. null = not loaded (the server still checks).
+  const [registeredNames, setRegisteredNames] = useState<string[] | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/warehouse/users/names", { credentials: "same-origin", cache: "no-store" })
+      .then(async (res) => (res.ok ? ((await res.json()) as { names?: string[] }) : null))
+      .then((data) => {
+        if (!cancelled && data?.names) setRegisteredNames(data.names);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  // What is typed in a name box that is not (yet) a registered name: shown in red, not saved,
+  // and dropped when the box is left.
+  const [nameDraft, setNameDraft] = useState<Record<string, string>>({});
+  // The names as saved (kept when saving again even if no longer a registered account).
+  const savedSignoffs = useRef<Record<string, string>>({});
+  const registeredName = (value: string) => {
+    const key = personKey(value);
+    return registeredNames?.find((name) => personKey(name) === key);
+  };
+  // A name box's value / typing / leaving: a registered name (or an empty box) is kept for the
+  // lorry; anything else stays a red draft until it matches or the box is left.
+  const nameInput = (key: string, shown: string, locked = false) => ({
+    value: nameDraft[key] ?? shown,
+    list: locked ? undefined : "registered-account-names",
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (locked) return;
+      const value = e.target.value;
+      const match = value.trim() === "" ? "" : registeredNames === null ? value : registeredName(value);
+      if (match === undefined) {
+        setNameDraft((prev) => ({ ...prev, [key]: value }));
+        return;
+      }
+      setNameDraft((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      signoffEdited.current = true;
+      setSignoff((prev) => ({ ...prev, [key]: match }));
+    },
+    onBlur: () =>
+      setNameDraft((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }),
+  });
+  const nameBad = (key: string) => key in nameDraft;
+  const nameTitle = (key: string, fallback: string) =>
+    nameBad(key) ? "Not a registered account: pick a name from the list" : fallback;
   // Panel table (replaces scanning panels): "box|<model>" and "loose|<model>" = the Box Qty and
   // Loose Qty typed, saved for the lorry as "panel_plan".
   const [panelPlan, setPanelPlan] = useState<Record<string, string>>({});
   const panelPlanLoaded = useRef(false);
+  // Inverter / Battery table (replaces scanning them on Preparing): "<cat>|<model>" = the Qty
+  // loaded typed, saved for the lorry as "unit_plan".
+  const [unitPlan, setUnitPlan] = useState<Record<string, string>>({});
   // Site Check issues (broken, not delivered, ...): saved for the lorry as "site_issue".
   const [siteIssues, setSiteIssues] = useState<{ id: string; item: string; qty: string; issue: string }[]>([]);
   const siteIssuesEdited = useRef(false);
@@ -12959,9 +13298,11 @@ function StockOutLorryPage({
         let elecBox = "";
         const signoffs: Record<string, string> = {};
         const plan: Record<string, string> = {};
+        const units: Record<string, string> = {};
         const issues: { id: string; item: string; qty: string; issue: string }[] = [];
         (data?.entries ?? []).forEach((entry) => {
           if (entry.kind === "panel_plan") plan[entry.key] = entry.value;
+          if (entry.kind === "unit_plan") units[entry.key] = entry.value;
           if (entry.kind === "site_issue") {
             const [id, item, issue] = entry.key.split("|");
             if (id && item && issue) issues.push({ id, item, issue, qty: entry.value });
@@ -12972,12 +13313,14 @@ function StockOutLorryPage({
           if (entry.kind === "electrical_box") elecBox = entry.value;
           if (entry.kind === "signoff") signoffs[entry.key] = entry.value;
         });
+        savedSignoffs.current = signoffs;
         setSignoff((prev) => ({ ...sampleLorrySignoffs(lorryKey), ...signoffs, ...prev }));
         setPartQty((prev) => ({ ...parts, ...prev }));
         setMountBoxQty((prev) => prev || box);
         setElecQty((prev) => ({ ...elec, ...prev }));
         setElecBoxQty((prev) => prev || elecBox);
         setPanelPlan((prev) => ({ ...plan, ...prev }));
+        setUnitPlan((prev) => ({ ...units, ...prev }));
         setSiteIssues((prev) => (prev.length > 0 ? prev : issues.sort((x, y) => x.id.localeCompare(y.id))));
         // Only a successful read lets later edits save (so a failed read cannot wipe them).
         if (data) {
@@ -13015,6 +13358,34 @@ function StockOutLorryPage({
   // The lorry's panels by model. Once a quantity is changed, every model's Box Qty and Loose Qty
   // are saved (so Site Check knows how many spare panels come back).
   const panelGroups = useMemo(() => panelLoadGroups(txs), [txs]);
+  const inverterGroups = useMemo(() => unitLoadGroups(txs, "inverter"), [txs]);
+  const batteryGroups = useMemo(() => unitLoadGroups(txs, "battery"), [txs]);
+  // Inverter / battery Qty loaded: once one is changed, every model's is saved (as the panels').
+  useEffect(() => {
+    if (!panelPlanLoaded.current) return;
+    const timer = setTimeout(() => {
+      const entries = (
+        [
+          ["inverter", inverterGroups],
+          ["battery", batteryGroups],
+        ] as const
+      ).flatMap(([cat, groups]) =>
+        groups.map((group) => ({
+          kind: "unit_plan" as const,
+          key: `${cat}|${group.model}`,
+          value: String(unitPlanLoad(unitPlan, cat, group).loaded),
+        })),
+      );
+      void fetch("/api/warehouse/entries", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ job: lorryKey, kinds: ["unit_plan"], entries }),
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [unitPlan, lorryKey]);
   // Site Check issues: the complete rows (item, issue and a quantity) are saved after a short pause.
   useEffect(() => {
     if (!mountLoaded.current || !siteIssuesEdited.current) return;
@@ -13182,8 +13553,8 @@ function StockOutLorryPage({
               <th scope="col">Customer</th>
               <th scope="col">Item</th>
               <th scope="col" className={styles.num}>Box Qty</th>
-              <th scope="col" style={{ color: "var(--green)" }}>Packed by</th>
-              <th scope="col" style={{ color: "var(--green)" }}>{checkedLabel}</th>
+              <th scope="col" style={{ color: "var(--green)" }}>Packed by{prepInfo}</th>
+              <th scope="col" style={{ color: "var(--green)", ...(stageProp === "verified" ? { background: "#e2e8f0" } : {}) }}>{checkedLabel}{checkedInfo}</th>
             </tr>
           </thead>
           <tbody>
@@ -13279,15 +13650,31 @@ function StockOutLorryPage({
   useEffect(() => {
     if (!mountLoaded.current || !signoffEdited.current) return;
     const timer = setTimeout(() => {
+      // Only registered names are saved (and any name already saved, kept as it was).
       const entries = Object.entries(signoff)
         .filter(([, value]) => value.trim() !== "")
+        .filter(
+          ([key, value]) =>
+            registeredNames === null ||
+            registeredName(value) !== undefined ||
+            personKey(savedSignoffs.current[key] ?? "") === personKey(value),
+        )
         .map(([key, value]) => ({ kind: "signoff" as const, key, value: value.trim().slice(0, 100) }));
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         credentials: "same-origin",
         body: JSON.stringify({ job: lorryKey, kinds: ["signoff"], entries }),
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          if (res.ok) {
+            savedSignoffs.current = Object.fromEntries(entries.map((entry) => [entry.key, entry.value]));
+            return;
+          }
+          const body = (await res.json().catch(() => ({}))) as { error?: string };
+          setSubmitError(body.error || "Could not save the names.");
+        })
+        .catch(() => {});
     }, 600);
     return () => clearTimeout(timer);
   }, [signoff, lorryKey]);
@@ -13301,12 +13688,16 @@ function StockOutLorryPage({
   const loadingLocked = stage === "verified" && txs.length > 0 && txs.every((tx) => loadedRefs.has(tx.reference));
   // The sign-off names can no longer be changed.
   const signoffLocked = preparingLocked || loadingLocked;
+  // Admin on Loading (before its Submit): Preparing's names can be edited too.
+  const adminNameEdit = isAdmin && stageProp === "verified" && !loadingLocked;
+  // Preparing's names show as text on Loading (an admin can still type over them).
+  const prepNamesTextOnly = stage === "verified" && !adminNameEdit;
   // Stock Out › Loading: the tables follow Preparing, and every quantity is shown as text (no box).
   const qtyTextOnly = stage === "verified";
   // Stock Out › Loading: Preparing's Packed / Prepared by names are shown as text only; Loading's
   // own "Loading Checked by" names (keys "loading_checked:<row>") are the ones typed there.
   const signoffField = (key: string, label: string, recorded: string, align: "right" | "left" = "right") =>
-    stage === "verified" && !isCheckedKey(key) ? (
+    prepNamesTextOnly && !isCheckedKey(key) ? (
       <div
         style={{
           display: "flex",
@@ -13319,7 +13710,7 @@ function StockOutLorryPage({
           fontWeight: 700,
         }}
       >
-        {label}:<span style={{ color: "#000", fontWeight: 600 }}>{(signoff[key] ?? recorded) || "—"}</span>
+        {label}{label === checkedLabel ? checkedInfo : prepInfo}:<span style={{ color: "#000", fontWeight: 600 }}>{(signoff[key] ?? recorded) || "—"}</span>
       </div>
     ) : (
     <label
@@ -13334,28 +13725,22 @@ function StockOutLorryPage({
         fontWeight: 700,
       }}
     >
-      {label}:
+      {label}{label === checkedLabel ? checkedInfo : prepInfo}:
       <input
         type="text"
-        value={signoff[key] ?? recorded}
+        {...nameInput(key, signoff[key] ?? recorded, signoffLocked)}
         placeholder="—"
         maxLength={100}
         readOnly={signoffLocked}
-        onChange={(e) => {
-          if (signoffLocked) return;
-          signoffEdited.current = true;
-          const value = e.target.value;
-          setSignoff((prev) => ({ ...prev, [key]: value }));
-        }}
         aria-label={signoffLocked ? label : `${label} (editable)`}
-        title={signoffLocked ? "Submitted: view only" : `Type to change who this is ${label.toLowerCase()}`}
+        title={nameTitle(key, signoffLocked ? "Submitted: view only" : `Type to change who this is ${label.toLowerCase()}`)}
         style={{
           width: "220px",
           padding: "6px 8px",
           border: "1px solid #cbd5e1",
           borderRadius: "6px",
           fontSize: "13px",
-          color: "#000",
+          color: nameBad(key) ? "#b91c1c" : "#000",
           fontWeight: 600,
           background: signoffLocked ? "#f1f5f9" : undefined,
           cursor: signoffLocked ? "default" : undefined,
@@ -13716,10 +14101,21 @@ function StockOutLorryPage({
     pendingTxs.filter((tx) => unitsNeeded(tx, "panel") > 0).forEach((tx) => onRecordMaterial(tx.reference, "panel"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [itemPick]);
-  const unitsLeftOf = (cats: readonly ("panel" | "inverter" | "battery")[]) =>
-    cats.reduce((sum, cat) => sum + pendingTxs.reduce((s, tx) => s + needOf(tx, cat), 0), 0);
-  const panelsLeft = unitsLeftOf(["panel"]);
-  const unitsLeft = unitsLeftOf(["inverter", "battery"]);
+  // Inverters / batteries: the same checklist table as the panels (no scanning); checked when no
+  // model is short.
+  const unitGroupsOf = (cat: "inverter" | "battery") => (cat === "inverter" ? inverterGroups : batteryGroups);
+  const unitChecklistDone = (cat: "inverter" | "battery") =>
+    unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlan, cat, group).short === 0);
+  // Who prepared them: recorded once, when its table is first opened on Preparing (as the panels').
+  const recordedUnitChecklist = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if ((itemPick !== "inverter" && itemPick !== "battery") || stage !== "preparing") return;
+    if (recordedUnitChecklist.current.has(itemPick) || pendingTxs.length === 0) return;
+    recordedUnitChecklist.current.add(itemPick);
+    if (!lorryPackedBy[itemPick]) onRecordMaterial(lorryKey, itemPick);
+    pendingTxs.filter((tx) => unitsNeeded(tx, itemPick) > 0).forEach((tx) => onRecordMaterial(tx.reference, itemPick));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemPick]);
   const lorryChecks = [
     {
       label: "Panel (short)",
@@ -13727,12 +14123,17 @@ function StockOutLorryPage({
       show: pendingTxs.some((tx) => unitsNeeded(tx, "panel") > 0),
     },
     {
-      label: "Inverter / Battery scanned",
-      done: unitsLeft === 0,
-      show: pendingTxs.some((tx) => unitsNeeded(tx, "inverter") > 0 || unitsNeeded(tx, "battery") > 0),
+      label: "Inverter (short)",
+      done: unitChecklistDone("inverter"),
+      show: pendingTxs.some((tx) => unitsNeeded(tx, "inverter") > 0),
+    },
+    {
+      label: "Battery (short)",
+      done: unitChecklistDone("battery"),
+      show: pendingTxs.some((tx) => unitsNeeded(tx, "battery") > 0),
     },
     { label: "Mounting Structure", done: lorryMountCount > 0, show: pendingTxs.some((tx) => hasItem(tx, "mounting")) },
-    { label: "Electrical Item", done: lorryElecCount > 0, show: pendingTxs.length > 0 },
+    { label: "Electrical Item", done: lorryElecCount > 0, show: pendingTxs.some((tx) => needsElectrical(tx)) },
     { label: "Special Material", done: lorryCommCount > 0, show: pendingTxs.some((tx) => hasItem(tx, "commercial")) },
   ].filter((check) => check.show);
   const missing = lorryChecks.filter((check) => !check.done).map((check) => check.label);
@@ -13767,6 +14168,10 @@ function StockOutLorryPage({
   // "electrical", ...). A row starts with the lorry's one older name, else (Preparing) who
   // pressed Submit. Loading and Site Check have their own: "Loading Checked by", "Site Checked by".
   const checkedLabel = siteCheck ? "Site Checked by" : stage === "verified" ? "Loading Checked by" : "Checked by";
+  // Preparing (every ⓘ) and Loading (Loading Checked by): the ⓘ also says who may still edit the names.
+  const adminEditInfo = <SignoffInfo note="Admin accounts can edit names only before submitting." />;
+  const prepInfo = stageProp === "preparing" ? adminEditInfo : <SignoffInfo />;
+  const checkedInfo = stageProp === "siteCheck" ? <SignoffInfo /> : adminEditInfo;
   const checkedFallback =
     signoff[checkKey] ??
     (stage === "verified" ? "" : Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", "));
@@ -13774,21 +14179,16 @@ function StockOutLorryPage({
   const checkedCell = (row: string, what: string) => {
     const key = `${checkKey}:${row}`;
     return (
-      <td style={{ verticalAlign: "middle" }}>
+      // Loading: Loading Checked by is one shade darker (as the Pcs column).
+      <td style={{ verticalAlign: "middle", ...(stageProp === "verified" ? { background: "#f1f5f9" } : {}) }}>
         <input
           type="text"
-          value={checkedName(row)}
+          {...nameInput(key, checkedName(row), signoffLocked)}
           placeholder="—"
           maxLength={100}
           readOnly={signoffLocked}
-          onChange={(e) => {
-            if (signoffLocked) return;
-            signoffEdited.current = true;
-            const value = e.target.value;
-            setSignoff((prev) => ({ ...prev, [key]: value }));
-          }}
           aria-label={signoffLocked ? `${checkedLabel} for ${what}` : `${checkedLabel} for ${what} (editable)`}
-          title={signoffLocked ? "Submitted: view only" : `Type who checked ${what}`}
+          title={nameTitle(key, signoffLocked ? "Submitted: view only" : `Type who checked ${what}`)}
           style={{
             width: "100%",
             minWidth: "120px",
@@ -13800,15 +14200,93 @@ function StockOutLorryPage({
             outline: "none",
             background: "transparent",
             fontSize: "13px",
-            color: "#000",
+            color: nameBad(key) ? "#b91c1c" : "#000",
             fontWeight: 600,
           }}
         />
       </td>
     );
   };
+  // Loading: the Panel / Inverter / Battery tables are Preparing's, with Preparing's Prepared by and
+  // Checked by (view only) under a "Preparing" header and Loading Checked by under "Loading".
+  const loadingView = stage === "verified" && !siteCheck;
+  const preparingCheckedFallback =
+    signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
+  const preparingCheckedCell = (row: string) => {
+    const key = `checked:${row}`;
+    const name = signoff[key] ?? preparingCheckedFallback;
+    if (!adminNameEdit) {
+      return <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{name || "—"}</td>;
+    }
+    return (
+      <td style={{ verticalAlign: "middle" }}>
+        <input
+          type="text"
+          {...nameInput(key, name, false)}
+          placeholder="—"
+          maxLength={100}
+          aria-label="Preparing Checked by (editable)"
+          title={nameTitle(key, "Admin: type to change who checked this on Preparing")}
+          style={{
+            width: "100%",
+            minWidth: "120px",
+            height: "32px",
+            boxSizing: "border-box",
+            padding: "6px 0",
+            verticalAlign: "middle",
+            border: "1px solid transparent",
+            outline: "none",
+            background: "transparent",
+            fontSize: "13px",
+            color: nameBad(key) ? "#b91c1c" : "#000",
+            fontWeight: 600,
+          }}
+        />
+      </td>
+    );
+  };
+  // A checklist table's header: the item columns, then Prepared by / Checked by (on Loading,
+  // grouped under Preparing, with Loading Checked by under Loading).
+  const checklistHead = (cols: { label: string; num?: boolean; shaded?: boolean }[]) => {
+    const itemTh = (col: (typeof cols)[number], rowSpan?: number) => (
+      <th
+        key={col.label}
+        scope="col"
+        rowSpan={rowSpan}
+        className={col.num ? styles.num : undefined}
+        style={col.shaded ? { background: "#e2e8f0" } : undefined}
+      >
+        {col.label}
+      </th>
+    );
+    if (!loadingView) {
+      return (
+        <thead>
+          <tr>
+            {cols.map((col) => itemTh(col))}
+            <th scope="col">Prepared by{prepInfo}</th>
+            <th scope="col">{checkedLabel}{checkedInfo}</th>
+          </tr>
+        </thead>
+      );
+    }
+    return (
+      <thead>
+        <tr>
+          {cols.map((col) => itemTh(col, 2))}
+          <th scope="colgroup" colSpan={2} style={{ textAlign: "center" }}>Preparing</th>
+          <th scope="colgroup" style={{ textAlign: "center", background: "#e2e8f0" }}>Loading</th>
+        </tr>
+        <tr>
+          <th scope="col">Prepared by{prepInfo}</th>
+          <th scope="col">Checked by{prepInfo}</th>
+          <th scope="col" style={{ background: "#e2e8f0" }}>{checkedLabel}{checkedInfo}</th>
+        </tr>
+      </thead>
+    );
+  };
   // Prepared / Packed by under a table, with its Checked by beside it.
-  const signoffPair = (row: string, label: string, recorded: string) => (
+  const signoffPair =(row: string, label: string, recorded: string) => (
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", columnGap: "20px" }}>
       {signoffField(row, label, recorded)}
       {signoffField(`${checkKey}:${row}`, checkedLabel, checkedFallback)}
@@ -14248,6 +14726,13 @@ function StockOutLorryPage({
         </div>
       )}
 
+      {/* The registered accounts, suggested in every Prepared / Packed / Checked by box */}
+      <datalist id="registered-account-names">
+        {(registeredNames ?? []).map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
+
       {/* Item cards, as on the job page (tap again to show every customer). Which cards show is
           the lorry's; the figures are the picked customer's when one is picked. */}
       {txs.length > 0 && (
@@ -14259,7 +14744,17 @@ function StockOutLorryPage({
                 type="button"
                 className={`${styles.soCard} ${itemPick === item.id ? styles.soCardActive : ""}`}
                 aria-pressed={itemPick === item.id}
-                title={itemPick === item.id ? "Show all customers" : item.id === "panel" ? "Set the panel boxes and loose panels for this lorry" : item.serial ? `Scan ${item.label.toLowerCase()} for this lorry` : `Show each customer's ${item.label.toLowerCase()}`}
+                title={
+                  itemPick === item.id
+                    ? "Show all customers"
+                    : item.id === "panel"
+                      ? "Set the panel boxes and loose panels for this lorry"
+                      : item.serial
+                        ? siteCheck
+                          ? `Scan ${item.label.toLowerCase()} for this lorry`
+                          : `Check the ${item.label.toLowerCase()} loaded on this lorry`
+                        : `Show each customer's ${item.label.toLowerCase()}`
+                }
                 onClick={() => setItemPick((cur) => (cur === item.id ? "all" : item.id))}
               >
                 <span className={styles.soCardLabel}>{item.label}</span>
@@ -14272,6 +14767,10 @@ function StockOutLorryPage({
                     ? panelChecklistDone
                       ? "✓ Box / loose set"
                       : "Panels short"
+                    : (item.id === "inverter" || item.id === "battery") && !siteCheck
+                    ? unitChecklistDone(item.id)
+                      ? "✓ Qty set"
+                      : `${item.label} short`
                     : pickedCustomer
                     ? item.sub
                     : item.id === "mounting"
@@ -14297,17 +14796,13 @@ function StockOutLorryPage({
           </p>
           <div className={styles.tableWrap}>
             <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-              <thead>
-                <tr>
-                  <th scope="col">Panel Model</th>
-                  {/* Panel Pcs: from the invoices (not edited), one shade darker */}
-                  <th scope="col" className={styles.num} style={{ background: "#e2e8f0" }}>Panel Pcs</th>
-                  <th scope="col" className={styles.num}>Box Qty</th>
-                  <th scope="col" className={styles.num}>Loose Qty</th>
-                  <th scope="col">Prepared by</th>
-                  <th scope="col">{checkedLabel}</th>
-                </tr>
-              </thead>
+              {/* Panel Pcs: from the invoices (not edited), one shade darker */}
+              {checklistHead([
+                { label: "Panel Model" },
+                { label: "Panel Pcs", num: true, shaded: true },
+                { label: "Box Qty", num: true },
+                { label: "Loose Qty", num: true },
+              ])}
               <tbody>
                 {panelGroups.map((group) => {
                   const editable = stage === "preparing" && pendingTxs.length > 0;
@@ -14363,23 +14858,17 @@ function StockOutLorryPage({
                         const preparedName = signoff[preparedKey] ?? signoff.panel ?? lorryPackedBy.panel ?? "";
                         return (
                         <td style={{ verticalAlign: "middle" }}>
-                          {stage === "verified" ? (
+                          {prepNamesTextOnly ? (
                             <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
                           ) : (
                             <input
                               type="text"
-                              value={preparedName}
+                              {...nameInput(preparedKey, preparedName, signoffLocked)}
                               placeholder="—"
                               maxLength={100}
                               readOnly={signoffLocked}
-                              onChange={(e) => {
-                                if (signoffLocked) return;
-                                signoffEdited.current = true;
-                                const value = e.target.value;
-                                setSignoff((prev) => ({ ...prev, [preparedKey]: value }));
-                              }}
                               aria-label={signoffLocked ? `Prepared by for ${group.model}` : `Prepared by for ${group.model} (editable)`}
-                              title={signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model} panels`}
+                              title={nameTitle(preparedKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model} panels`)}
                               style={{
                                 width: "100%",
                                 minWidth: "120px",
@@ -14391,7 +14880,7 @@ function StockOutLorryPage({
                                 outline: "none",
                                 background: "transparent",
                                 fontSize: "13px",
-                                color: "#000",
+                                color: nameBad(preparedKey) ? "#b91c1c" : "#000",
                                 fontWeight: 600,
                               }}
                             />
@@ -14399,6 +14888,7 @@ function StockOutLorryPage({
                         </td>
                         );
                       })()}
+                      {loadingView && preparingCheckedCell(`panel|${group.model}`)}
                       {checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
                     </tr>
                   );
@@ -14409,8 +14899,119 @@ function StockOutLorryPage({
         </div>
       )}
 
-      {/* Inverter / Battery: one scanner for the whole lorry */}
-      {pickedSerial && ((itemPick as string) !== "panel" || siteCheck) && txs.length > 0 && (
+      {/* Inverter / Battery (Preparing, Loading): one row per model with the Qty loaded, as the
+          panels (no scanning) */}
+      {(itemPick === "inverter" || itemPick === "battery") && !siteCheck && unitGroupsOf(itemPick).length > 0 && (() => {
+        const cat = itemPick;
+        const label = cat === "inverter" ? "Inverter" : "Battery";
+        const editable = stage === "preparing" && pendingTxs.length > 0;
+        return (
+          <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
+            <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for this lorry</h2>
+            <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
+              Count each {label.toLowerCase()} model loaded. Change Qty Loaded if the lorry is loaded differently.
+            </p>
+            <div className={styles.tableWrap}>
+              <table className={`${styles.detailTable} ${styles.lorryTable}`}>
+                {/* Pcs: from the invoices (not edited), one shade darker */}
+                {checklistHead([
+                  { label: `${label} Model` },
+                  { label: `${label} Pcs`, num: true, shaded: true },
+                  { label: "Qty Loaded", num: true },
+                ])}
+                <tbody>
+                  {unitGroupsOf(cat).map((group) => {
+                    const planKey = `${cat}|${group.model}`;
+                    const load = unitPlanLoad(unitPlan, cat, group);
+                    // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
+                    // who was recorded for the lorry's inverters / batteries.
+                    const preparedName = signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
+                    return (
+                      <tr key={group.model}>
+                        <td>
+                          <strong>{group.model}</strong>
+                          {load.short > 0 && (
+                            <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
+                          )}
+                          {load.spare > 0 && (
+                            <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b45309" }}>
+                              {load.spare} to return after install
+                            </span>
+                          )}
+                        </td>
+                        <td className={styles.num} style={{ verticalAlign: "middle", background: "#f1f5f9", fontWeight: 600 }}>{group.total}</td>
+                        <td className={styles.num} style={{ verticalAlign: "middle" }}>
+                          {editable ? (
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              inputMode="numeric"
+                              aria-label={`Qty loaded for ${group.model}`}
+                              value={unitPlan[planKey] ?? String(load.loaded)}
+                              onChange={(e) => {
+                                const next = e.target.value.replace(/[^0-9]/g, "");
+                                setUnitPlan((prev) => ({ ...prev, [planKey]: next }));
+                              }}
+                              style={{
+                                width: "70px",
+                                height: "32px",
+                                boxSizing: "border-box",
+                                padding: "6px 8px",
+                                border: "1px solid #cbd5e1",
+                                borderRadius: "6px",
+                                fontSize: "13px",
+                                textAlign: "right",
+                                verticalAlign: "middle",
+                              }}
+                            />
+                          ) : (
+                            load.loaded
+                          )}
+                        </td>
+                        <td style={{ verticalAlign: "middle" }}>
+                          {prepNamesTextOnly ? (
+                            <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
+                          ) : (
+                            <input
+                              type="text"
+                              {...nameInput(planKey, preparedName, signoffLocked)}
+                              placeholder="—"
+                              maxLength={100}
+                              readOnly={signoffLocked}
+                              aria-label={signoffLocked ? `Prepared by for ${group.model}` : `Prepared by for ${group.model} (editable)`}
+                              title={nameTitle(planKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model}`)}
+                              style={{
+                                width: "100%",
+                                minWidth: "120px",
+                                height: "32px",
+                                boxSizing: "border-box",
+                                padding: "6px 0",
+                                verticalAlign: "middle",
+                                border: "1px solid transparent",
+                                outline: "none",
+                                background: "transparent",
+                                fontSize: "13px",
+                                color: nameBad(planKey) ? "#b91c1c" : "#000",
+                                fontWeight: 600,
+                              }}
+                            />
+                          )}
+                        </td>
+                        {loadingView && preparingCheckedCell(planKey)}
+                        {checkedCell(planKey, `the ${group.model}`)}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Site Check: one scanner for the whole lorry (each panel / inverter / battery on site) */}
+      {pickedSerial && siteCheck && txs.length > 0 && (
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
           <div className={styles.scannerHeader}>
             <div>
@@ -14614,8 +15215,8 @@ function StockOutLorryPage({
                               <th scope="col">Serial Code</th>
                               <th scope="col">{pickedLabel} Brand</th>
                               <th scope="col" className={styles.num}>Quantity</th>
-                              {!siteCheck && <th scope="col">Prepared by</th>}
-                              <th scope="col">{checkedLabel}</th>
+                              {!siteCheck && <th scope="col">Prepared by{prepInfo}</th>}
+                              <th scope="col">{checkedLabel}{checkedInfo}</th>
                               <th scope="col" aria-label="Remove" />
                             </tr>
                           </thead>
@@ -14657,18 +15258,12 @@ function StockOutLorryPage({
                                       ) : (
                                         <input
                                           type="text"
-                                          value={preparedName}
+                                          {...nameInput(preparedKey, preparedName, signoffLocked)}
                                           placeholder="—"
                                           maxLength={100}
                                           readOnly={signoffLocked}
-                                          onChange={(e) => {
-                                            if (signoffLocked) return;
-                                            signoffEdited.current = true;
-                                            const value = e.target.value;
-                                            setSignoff((prev) => ({ ...prev, [preparedKey]: value }));
-                                          }}
                                           aria-label={signoffLocked ? `Prepared by for ${scan.code}` : `Prepared by for ${scan.code} (editable)`}
-                                          title={signoffLocked ? "Submitted: view only" : `Type to change who prepared ${scan.code}`}
+                                          title={nameTitle(preparedKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared ${scan.code}`)}
                                           style={{
                                             width: "100%",
                                             minWidth: "120px",
@@ -14679,7 +15274,7 @@ function StockOutLorryPage({
                                             outline: "none",
                                             background: "transparent",
                                             fontSize: "13px",
-                                            color: "#000",
+                                            color: nameBad(preparedKey) ? "#b91c1c" : "#000",
                                             fontWeight: 600,
                                           }}
                                         />
@@ -14763,8 +15358,8 @@ function StockOutLorryPage({
                           <th scope="col">Customer</th>
                           <th scope="col">Item</th>
                           <th scope="col" className={styles.num}>Box Qty</th>
-                          <th scope="col" style={{ color: "var(--green)" }}>Packed by</th>
-                          <th scope="col" style={{ color: "var(--green)" }}>{checkedLabel}</th>
+                          <th scope="col" style={{ color: "var(--green)" }}>Packed by{prepInfo}</th>
+                          <th scope="col" style={{ color: "var(--green)", ...(stageProp === "verified" ? { background: "#e2e8f0" } : {}) }}>{checkedLabel}{checkedInfo}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -15190,8 +15785,7 @@ function StockOutLorryPage({
         <div className={styles.lorrySubmitRow}>
           {!allVerified && !allScanned && (
             <span className={styles.note} style={{ margin: 0 }}>
-              Still to check: {missing.join(", ")}
-              {unitsLeft > 0 ? ` (${unitsLeft} ${unitsLeft === 1 ? "unit" : "units"} to scan)` : ""}.
+              Still to check: {missing.join(", ")}.
             </span>
           )}
           {allVerified && stage === "verified" && notLoaded.length > 0 && loadingPhotosMissing.length > 0 && (
@@ -15202,12 +15796,6 @@ function StockOutLorryPage({
           {submitError && (
             <span className={styles.note} style={{ color: "#b91c1c", margin: 0 }}>
               {submitError}
-            </span>
-          )}
-          {!checkerOk && !(allVerified && (stage === "preparing" || notLoaded.length === 0)) && (
-            <span className={styles.note} style={{ color: "#b91c1c", margin: 0, fontWeight: 600 }}>
-              Checked by must be a different person from Prepared / Packed by ({sameChecker.join(", ")}). Ask another
-              person to sign in and submit.
             </span>
           )}
           {allVerified && stage === "preparing" ? (

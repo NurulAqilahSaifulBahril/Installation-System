@@ -3,6 +3,7 @@ import { z } from "zod";
 import { AuthError } from "@/lib/auth";
 import { requireUser, requireWriter } from "@/lib/warehouse-auth";
 import { queryProxy } from "@/lib/proxy-db";
+import { activeWarehouseUserNames, userNameKey } from "@/lib/warehouse-users";
 
 export const dynamic = "force-dynamic";
 
@@ -92,6 +93,8 @@ const KINDS = [
   "lorry",
   "signoff",
   "panel_plan",
+  // A Stock Out lorry's inverter / battery checklist: key = "<inverter|battery>|<model>", value = Qty loaded.
+  "unit_plan",
   "panel_return",
   "site_issue",
 ] as const;
@@ -127,6 +130,27 @@ export async function PUT(request: Request) {
 
   try {
     await ensureTable();
+    // Prepared / Packed / Checked by: a name that is new or changed must be an active account
+    // (Admin tab). Names saved earlier are kept as they are.
+    const signoffs = entries.filter((entry) => entry.kind === "signoff");
+    if (kinds.includes("signoff") && signoffs.length > 0) {
+      const saved = await queryProxy<{ entry_key: string; value: string }>(
+        "select entry_key, value from public.warehouse_job_entries where job_ref = $1 and kind = 'signoff'",
+        [job],
+      );
+      const before = new Map(saved.map((row) => [row.entry_key, userNameKey(row.value)]));
+      const changed = signoffs.filter((entry) => before.get(entry.key) !== userNameKey(entry.value));
+      if (changed.length > 0) {
+        const registered = new Set((await activeWarehouseUserNames()).map(userNameKey));
+        const unknown = Array.from(new Set(changed.filter((entry) => !registered.has(userNameKey(entry.value))).map((entry) => entry.value)));
+        if (unknown.length > 0) {
+          return NextResponse.json(
+            { error: `Not a registered account: ${unknown.join(", ")}. Pick a name from the list.` },
+            { status: 400 },
+          );
+        }
+      }
+    }
     // Remove what was cleared, then save what is there now.
     for (const kind of kinds) {
       const keep = entries.filter((entry) => entry.kind === kind).map((entry) => entry.key);

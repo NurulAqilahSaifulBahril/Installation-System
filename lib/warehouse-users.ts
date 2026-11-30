@@ -77,3 +77,20 @@ export function toWarehouseUser(row: WarehouseUserRow) {
     createdAt: row.created_at,
   };
 }
+
+// A name compared loosely (case and spacing), as the Stock Out pages compare people.
+export const userNameKey = (name: string) => name.trim().toLocaleLowerCase("en-MY").replace(/\s+/g, " ");
+
+// The names of the active Inventory Management accounts (sorted, no duplicates).
+export async function activeWarehouseUserNames(): Promise<string[]> {
+  await ensureWarehouseUsersTable();
+  const rows = await queryProxy<{ name: string | null }>(
+    "select name from public.warehouse_users where is_active and coalesce(trim(name), '') <> '' order by name asc",
+  );
+  const seen = new Map<string, string>();
+  rows.forEach((row) => {
+    const name = (row.name ?? "").trim().replace(/\s+/g, " ");
+    if (name && !seen.has(userNameKey(name))) seen.set(userNameKey(name), name);
+  });
+  return Array.from(seen.values());
+}

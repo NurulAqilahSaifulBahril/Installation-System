@@ -33,6 +33,16 @@ export type DeliveryCustomer = {
   installDate: string;
   installTime: string;
   team: string;
+  // The Installation Date hover card, as on the dashboard: its title ("Team 2", "Team 3
+  // (Proposed)", ...), the proposed slot ("AM" / "PM", proposals only) and the teams.
+  teamTitle: string;
+  proposedSlot: string;
+  installTeam: string;
+  wiringTeam: string;
+  supervisor: string;
+  // ETA typed for this stop (else it follows the run's date / departure time, shown lighter).
+  etaDateSet: boolean;
+  etaTimeSet: boolean;
   // Colour class of the Scheduling Team cell, as on the dashboard ("team-2", "team-default", …).
   teamClass: string;
   remark: string;
@@ -91,6 +101,8 @@ type RawGroup = {
   installationDate?: string;
   installationTeam?: string;
   wiringTeam?: string;
+  supervisor?: string;
+  supervisors?: string[];
   jobIds?: string[];
 };
 
@@ -240,6 +252,15 @@ export async function GET(request: Request) {
           : placement
             ? `Team ${placement.team} (Proposed)`
             : "";
+        const supervisor =
+          (Array.isArray(group?.supervisors) && group.supervisors.length
+            ? group.supervisors.filter(Boolean).join(", ")
+            : str(group?.supervisor)) || str(jobTeams.find((t) => t.role === "supervisor")?.teamName);
+        const teamTitle = group
+          ? str(group.teamLabel) || (rawTeam !== null && standard ? `Team ${rawTeam}` : str(group.name) || "Arranged Installation")
+          : placement
+            ? `Team ${placement.team} (Proposed)`
+            : "Installation Assignment";
         const teamParts: string[] = [];
         if (mainLabel) teamParts.push(mainLabel);
         if (installTeam) teamParts.push(`Installation Team: ${installTeam}`);
@@ -270,6 +291,13 @@ export async function GET(request: Request) {
           installDate,
           installTime,
           team: teamParts.join(", "),
+          teamTitle,
+          proposedSlot: !group && placement ? (str(placement.slot) || "am").toUpperCase() : "",
+          installTeam: installTeam || (!group && placement ? `Team ${placement.team}` : ""),
+          wiringTeam,
+          supervisor,
+          etaDateSet: Boolean(str(job.arrivalDate)),
+          etaTimeSet: Boolean(str(job.arrivalTime)),
           teamClass,
           remark,
           atap: /\(ATAP\)/i.test(name),

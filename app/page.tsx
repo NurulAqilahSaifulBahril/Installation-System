@@ -270,7 +270,27 @@ type DeliveryRun = {
   isWarehouseTransfer?: boolean;
 };
 
-type DeliveryStopItems = { panel: string; inverter: string; battery: string };
+type DeliveryStopItems = {
+  panel: string;
+  inverter: string;
+  battery: string;
+  // This stop's own ETA (col I) and installation date (col J), so a customer
+  // on two runs (e.g. panels in Nov, a battery top-up in Dec) shows each
+  // trip's dates instead of one job-wide value. installDate "" = the sheet
+  // leaves it blank. Absent on runs synced before these were recorded.
+  etaDate?: string;
+  etaTime?: string;
+  // The sheet's whole ETA cell when it names two dates ("21 Nov @4pm /
+  // 23 Nov @8am"), so the second one is not lost.
+  etaNote?: string;
+  installDate?: string;
+  installTime?: string;
+  // Last day of a multi-day install ("3 Nov - 5 Nov 2026 (3 days)").
+  installEndDate?: string;
+  // This stop's remark: the notes under the name in col B plus the extra
+  // stock in col M. "" = the sheet has none for this trip.
+  remark?: string;
+};
 
 // The warehouses a delivery run can depart from, kept as their own list below
 // the Stock delivery table rather than retyped into every run. A run stores
@@ -5988,9 +6008,6 @@ function titleCase(value: string) {
     .replace(/(^|[\s(/'-])\p{L}/gu, (letter) => letter.toLocaleUpperCase("en-MY"));
 }
 
-function isAtap(name: string) {
-  return /\(ATAP\)/i.test(name);
-}
 
 function displayName(name: string) {
   return titleCase(name.replace(/\(ATAP\)/gi, "").replace(/\s+/g, " "));
@@ -8684,11 +8701,6 @@ function InstallationGroupsView({
                               {job.invoiceNumber && (
                                 <span className="rti-muted rti-invoice">{job.invoiceNumber}</span>
                               )}
-                              {isAtap(job.customerName) && (
-                                <span className="rti-tag is-roof" title="Roof type from customer name">
-                                  ATAP
-                                </span>
-                              )}
                               {job.battery && job.battery !== "Not available" && (
                                 <span className="rti-tag is-battery" title={job.battery}>
                                   Battery
@@ -8769,7 +8781,6 @@ function InstallationGroupsView({
                               if (text === derivedPowerOutput(job)) return;
                               onSaveJob({ ...job, powerOutput: text });
                             }}
-                            placeholder="e.g. 11X 650W JinkoSolar TIGER NEO 3.0 Panel N-Type TOPCon"
                             aria-label={`Panel for ${displayName(job.customerName)}`}
                           />
                         ) : (
@@ -8791,7 +8802,6 @@ function InstallationGroupsView({
                               if (text === current) return;
                               onSaveJob({ ...job, inverterBattery: text });
                             }}
-                            placeholder="e.g. 10kW Hybrid"
                             aria-label={`Inverter for ${displayName(job.customerName)}`}
                           />
                         ) : (
@@ -11968,9 +11978,9 @@ function DeliveryPlanningView({
                       <th>Address</th>
                       <th>Agent</th>
                       <th>Phase</th>
-                      <th>Panel</th>
-                      <th>Inverter</th>
-                      <th>Battery</th>
+                      <th className="rti-stop-item-th">Panel</th>
+                      <th className="rti-stop-item-th">Inverter</th>
+                      <th className="rti-stop-item-th">Battery</th>
                       <th className="rti-th-darker">ETA</th>
                       <th className="rti-th-darker">Installation Date</th>
                       <th>Scheduling Team</th>
@@ -12000,18 +12010,27 @@ function DeliveryPlanningView({
                         (p) => p.jobId === job.id,
                       );
 
-                      const instDate =
-                        assignedGroup?.installationDate ||
-                        proposedPlacement?.date ||
-                        job.preferredInstallationDate ||
-                        job.installationDate ||
-                        job.visits?.[0]?.date ||
-                        null;
+                      // The sheet's Panel / Inverter / Battery cells for this stop, when
+                      // synced; edits then stay on this trip instead of the job's package.
+                      const stopItem = run.stopItems?.[job.id];
+                      // The sheet's own installation date for this stop wins, even
+                      // when blank: a delivery-only trip has no installation date.
+                      const hasSheetInst = stopItem?.installDate !== undefined;
+                      const instDate = hasSheetInst
+                        ? stopItem?.installDate || null
+                        : assignedGroup?.installationDate ||
+                          proposedPlacement?.date ||
+                          job.preferredInstallationDate ||
+                          job.installationDate ||
+                          job.visits?.[0]?.date ||
+                          null;
                       // Only show a time that belongs to the date shown: a visit
                       // on that day, else the agreed slot when it is that day.
                       // A group or proposal can move the date without a time.
                       const instDay = instDate ? instDate.slice(0, 10) : "";
-                      const instTime = instDay
+                      const instTime = hasSheetInst
+                        ? stopItem?.installTime || null
+                        : instDay
                         ? job.visits?.find((v) => v.date === instDay)?.time ||
                           (job.preferredInstallationDate?.slice(0, 10) === instDay
                             ? job.preferredInstallationTime
@@ -12019,21 +12038,52 @@ function DeliveryPlanningView({
                           null
                         : null;
                       const instTimeLabel = formatSheetClock(instTime);
+                      // This stop's own remark from the sheet, even when blank: a
+                      // customer's other trip must not lend it its notes.
+                      const hasSheetRemark = stopItem?.remark !== undefined;
                       const rowRemark = cleanDeliveryStockRemark(
-                        job.stockDetails || "",
+                        hasSheetRemark ? stopItem?.remark || "" : job.stockDetails || "",
                       );
-                      // The sheet's Panel / Inverter / Battery cells for this stop, when
-                      // synced; edits then stay on this trip instead of the job's package.
-                      const stopItem = run.stopItems?.[job.id];
+                      // This trip's own ETA from the sheet, even when blank (the
+                      // sheet gives no ETA, so neither do we); edits stay on this trip.
+                      const hasSheetEta = stopItem?.etaDate !== undefined;
+                      const etaDate = hasSheetEta
+                        ? stopItem?.etaDate || ""
+                        : job.arrivalDate ?? run.deliveryDate ?? "";
+                      const etaTime = hasSheetEta
+                        ? stopItem?.etaDate
+                          ? stopItem.etaTime || ""
+                          : ""
+                        : job.arrivalTime ?? run.departureTime ?? "09:00";
+                      const etaIsSet = hasSheetEta ? !!etaDate : !!job.arrivalDate;
+                      const saveEta = (patch: { date?: string; time?: string }) => {
+                        if (hasSheetEta && stopItem) {
+                          updateRun(run.id, {
+                            stopItems: {
+                              ...run.stopItems,
+                              [job.id]: {
+                                ...stopItem,
+                                ...(patch.date !== undefined ? { etaDate: patch.date } : {}),
+                                ...(patch.time !== undefined ? { etaTime: patch.time } : {}),
+                              },
+                            },
+                          });
+                          return;
+                        }
+                        onUpdateJob({
+                          ...job,
+                          ...(patch.date !== undefined ? { arrivalDate: patch.date || null } : {}),
+                          ...(patch.time !== undefined ? { arrivalTime: patch.time || null } : {}),
+                        });
+                      };
                       const stopItemCell = (
                         kind: keyof DeliveryStopItems,
                         value: string,
-                        placeholder: string,
                         label: string,
                         saveToJob: (text: string) => void,
                       ) => (
                         <td
-                          className="rti-edit-cell"
+                          className="rti-edit-cell rti-stop-item-cell"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <textarea
@@ -12055,7 +12105,6 @@ function DeliveryPlanningView({
                                 saveToJob(text);
                               }
                             }}
-                            placeholder={placeholder}
                             aria-label={label}
                           />
                         </td>
@@ -12248,31 +12297,6 @@ function DeliveryPlanningView({
                                   {job.invoiceNumber}
                                 </span>
                               )}
-                              {isAtap(job.customerName) && (
-                                <span
-                                  className="rti-tag is-roof"
-                                  title="Roof type from customer name"
-                                >
-                                  ATAP
-                                </span>
-                              )}
-                              {job.battery &&
-                                job.battery !== "Not available" && (
-                                  <span
-                                    className="rti-tag is-battery"
-                                    title={job.battery}
-                                  >
-                                    Battery
-                                  </span>
-                                )}
-                              {job.evDetails && (
-                                <span
-                                  className="rti-tag is-ev"
-                                  title={job.evDetails}
-                                >
-                                  EV
-                                </span>
-                              )}
                             </div>
                           </td>
 
@@ -12318,7 +12342,6 @@ function DeliveryPlanningView({
                           {stopItemCell(
                             "panel",
                             stopItem ? stopItem.panel : derivedPowerOutput(job),
-                            "e.g. 11X 650W JinkoSolar TIGER NEO 3.0 Panel N-Type TOPCon",
                             `Panel for ${displayName(job.customerName)}`,
                             (text) => onUpdateJob({ ...job, powerOutput: text }),
                           )}
@@ -12327,7 +12350,6 @@ function DeliveryPlanningView({
                           {stopItemCell(
                             "inverter",
                             stopItem ? stopItem.inverter : inverterText(job),
-                            "e.g. 10kW Hybrid",
                             `Inverter for ${displayName(job.customerName)}`,
                             (text) => onUpdateJob({ ...job, inverterBattery: text }),
                           )}
@@ -12340,7 +12362,6 @@ function DeliveryPlanningView({
                               : job.battery && job.battery !== "Not available"
                               ? job.battery
                               : "",
-                            "e.g. 1 x SAJ B3-16.0-LV",
                             `Battery for ${displayName(job.customerName)}`,
                             (text) => onUpdateJob({ ...job, battery: text }),
                           )}
@@ -12359,23 +12380,16 @@ function DeliveryPlanningView({
                                 <input
                                   type="date"
                                   className={`rti-eta-input ${
-                                    job.arrivalDate
-                                      ? "is-set"
-                                      : "is-inherited"
+                                    etaIsSet ? "is-set" : "is-inherited"
                                   }`}
-                                  value={
-                                    job.arrivalDate ?? run.deliveryDate ?? ""
-                                  }
+                                  value={etaDate}
                                   title={
-                                    job.arrivalDate
+                                    etaIsSet
                                       ? "Estimated arrival date"
                                       : "Inherited from run date (click to customize)"
                                   }
                                   onChange={(e) =>
-                                    onUpdateJob({
-                                      ...job,
-                                      arrivalDate: e.target.value || null,
-                                    })
+                                    saveEta({ date: e.target.value })
                                   }
                                 />
                               </div>
@@ -12388,25 +12402,26 @@ function DeliveryPlanningView({
                                   type="text"
                                   list="rti-slot-time-presets"
                                   className={`rti-eta-input ${
-                                    job.arrivalTime
+                                    hasSheetEta || job.arrivalTime
                                       ? "is-set"
                                       : "is-inherited"
                                   }`}
-                                  value={
-                                    job.arrivalTime ??
-                                    run.departureTime ??
-                                    "09:00"
-                                  }
-                                  placeholder="09:00"
+                                  value={etaTime}
+                                  placeholder={hasSheetEta ? "" : "09:00"}
                                   title="Estimated arrival time (click to edit)"
                                   onChange={(e) =>
-                                    onUpdateJob({
-                                      ...job,
-                                      arrivalTime: e.target.value || null,
-                                    })
+                                    saveEta({ time: e.target.value })
                                   }
                                 />
                               </div>
+                              {hasSheetEta && stopItem?.etaNote ? (
+                                <div
+                                  className="rti-eta-note"
+                                  title="The sheet's ETA cell names more than one date"
+                                >
+                                  Sheet: {stopItem.etaNote}
+                                </div>
+                              ) : null}
                             </div>
                           </td>
 
@@ -12422,6 +12437,10 @@ function DeliveryPlanningView({
                                 <span className="rti-inst-date-text">
                                   {instDate
                                     ? `${formatDateOnly(instDate)}${
+                                        hasSheetInst && stopItem?.installEndDate
+                                          ? ` – ${formatDateOnly(stopItem.installEndDate)}`
+                                          : ""
+                                      }${
                                         instTimeLabel ? ` @ ${instTimeLabel}` : ""
                                       }`
                                     : isJobWarehouse
@@ -12508,14 +12527,21 @@ function DeliveryPlanningView({
                                   const text = cleanDeliveryStockRemark(
                                     event.target.value,
                                   );
-                                  if (text === (job.stockDetails || ""))
+                                  if (text === rowRemark) return;
+                                  if (hasSheetRemark && stopItem) {
+                                    updateRun(run.id, {
+                                      stopItems: {
+                                        ...run.stopItems,
+                                        [job.id]: { ...stopItem, remark: text },
+                                      },
+                                    });
                                     return;
+                                  }
                                   onUpdateJob({
                                     ...job,
                                     stockDetails: text,
                                   });
                                 }}
-                                placeholder="Remarks"
                                 aria-label={`Remarks for ${displayName(
                                   job.customerName,
                                 )}`}

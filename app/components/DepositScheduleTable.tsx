@@ -1006,7 +1006,6 @@ export default function DepositScheduleTable({
                           className="rti-cell-textarea"
                           rows={2}
                           value={panelDraft[job.id] ?? panelText(job)}
-                          placeholder="e.g. 11X 650W JinkoSolar TIGER NEO 3.0 Panel N-Type TOPCon"
                           aria-label={`Panel for ${displayName(job.customerName)}`}
                           onChange={(e) => handlePanelChange(job.id, e.target.value)}
                           onBlur={() => handlePanelBlur(job)}
@@ -1017,7 +1016,6 @@ export default function DepositScheduleTable({
                           className="rti-cell-textarea"
                           rows={2}
                           value={inverterDraft[job.id] ?? inverterText(job)}
-                          placeholder="e.g. 10kW Hybrid"
                           aria-label={`Inverter for ${displayName(job.customerName)}`}
                           onChange={(e) => handleInverterChange(job.id, e.target.value)}
                           onBlur={() => handleInverterBlur(job)}

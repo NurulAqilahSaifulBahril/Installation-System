@@ -349,6 +349,9 @@ export type StockOutScheduleData = {
   scheduledDate: string;
   // Live jobs: the date of the job's own run on the Delivery Schedule (Stock Out's day).
   slotDate?: string;
+  // This slot's stop carries only batteries (Delivery Schedule: no panel, no inverter): no
+  // mounting, electrical or special material goes with it.
+  unitsOnly?: boolean;
   // Every day Stock Out lists the job on (its runs; a cancelled delivery: its latest run only).
   slotDates?: string[];
   installerTeam: string;
