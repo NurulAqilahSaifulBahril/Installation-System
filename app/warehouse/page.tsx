@@ -13541,16 +13541,11 @@ function StockOutLorryPage({
     return (
       <div className={styles.tableWrap}>
         <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-          <thead>
-            <tr>
-              <th scope="col" className={styles.num}>Index</th>
-              <th scope="col">Customer</th>
-              <th scope="col">Item</th>
-              <th scope="col" className={styles.num}>Box Qty</th>
-              <th scope="col" style={{ color: "var(--green)" }}>Packed by{prepInfo}</th>
-              <th scope="col" style={{ color: "var(--green)", ...(stageProp === "verified" ? { background: "#e2e8f0" } : {}) }}>{checkedLabel}{checkedInfo}</th>
-            </tr>
-          </thead>
+          {checklistHead(
+            [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
+            "Packed by",
+            true,
+          )}
           <tbody>
             {rows.map(({ tx, item, box }, i) => {
               const first = i === 0 || rows[i - 1].tx.reference !== tx.reference;
@@ -13572,7 +13567,8 @@ function StockOutLorryPage({
                   <td className={styles.num}>{box || "—"}</td>
                   {/* Who prepared the lorry's electrical items / special material */}
                   <td>{packedBy || "—"}</td>
-                  {/* Checked by (Loading Checked by) for these items: typed here, until Submit */}
+                  {earlierCheckedCells(packedKey)}
+                  {/* This stage's Checked by for these items: typed here, until Submit */}
                   {checkedCell(packedKey, commercial ? "the special material" : "the electrical items")}
                 </tr>
               );
@@ -13885,11 +13881,15 @@ function StockOutLorryPage({
   }
   // The photo shown full size (tapped thumbnail).
   const [loadingPhotoView, setLoadingPhotoView] = useState<string | null>(null);
-  // Loading's Submit waits for at least one photo of every card the lorry has.
+  // Loading's Submit waits for at least one photo of every card the lorry has. Site Check's waits
+  // only for every Panel / Inverter / Battery serial to be scanned on site: the small items
+  // (mounting, electrical, special material) have no serials, and photos are not required.
   const loadingPhotosMissing = [
-    ...lorryCards
-      .filter((card) => card.count > 0 && LOADING_PHOTO_ITEMS.includes(card.id) && loadingPhotosOf(card.id).length === 0)
-      .map((card) => (siteCheck ? `${card.label} photo` : card.label)),
+    ...(siteCheck
+      ? []
+      : lorryCards
+          .filter((card) => card.count > 0 && LOADING_PHOTO_ITEMS.includes(card.id) && loadingPhotosOf(card.id).length === 0)
+          .map((card) => card.label)),
     // Site Check: the units still to scan on site, per item.
     ...(siteCheck
       ? (["panel", "inverter", "battery"] as const).flatMap((cat) => {
@@ -14278,9 +14278,8 @@ function StockOutLorryPage({
       </td>
     );
   };
-  // Loading: the Panel / Inverter / Battery tables are Preparing's, with Preparing's Prepared by and
-  // Checked by (view only) under a "Preparing" header and Loading Checked by under "Loading".
-  const loadingView = stage === "verified" && !siteCheck;
+  // Loading and Site Check: the tables are Preparing's, with the earlier stages' names (view only)
+  // before this stage's own Checked by (see checklistHead).
   const preparingCheckedFallback =
     signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
   const preparingCheckedCell = (row: string) => (
@@ -14288,9 +14287,30 @@ function StockOutLorryPage({
       {(signoff[`checked:${row}`] ?? preparingCheckedFallback) || "—"}
     </td>
   );
-  // A checklist table's header: the item columns, then Prepared by / Checked by (on Loading,
-  // grouped under Preparing, with Loading Checked by under Loading).
-  const checklistHead = (cols: { label: string; num?: boolean; shaded?: boolean }[]) => {
+  // Site Check: Loading's own Loading Checked by, view only (one shade darker, as on Loading).
+  const loadingCheckedCell = (row: string) => (
+    <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600, background: "#f1f5f9" }}>
+      {(signoff[`loading_checked:${row}`] ?? signoff.loading_checked) || "—"}
+    </td>
+  );
+  // The earlier stages' names on a row (view only), before this stage's own Checked by:
+  // Loading shows Preparing's Checked by; Site Check also Loading's Loading Checked by.
+  const earlierCheckedCells = (row: string) => (
+    <>
+      {stage === "verified" && preparingCheckedCell(row)}
+      {siteCheck && loadingCheckedCell(row)}
+    </>
+  );
+  // A checklist table's header: the item columns, then the names, cumulative by stage.
+  // Preparing: Prepared by, Checked by. Loading: under "Preparing" (Prepared by, Checked by) and
+  // "Loading" (Loading Checked by). Site Check: those, then "Site Check" (Site Checked by).
+  // preparedLabel: "Packed by" for mounting / electrical / special material; green: their colour.
+  const checklistHead = (
+    cols: { label: string; num?: boolean; shaded?: boolean }[],
+    preparedLabel = "Prepared by",
+    green = false,
+  ) => {
+    const tone = green ? { color: "var(--green)" } : {};
     const itemTh = (col: (typeof cols)[number], rowSpan?: number) => (
       <th
         key={col.label}
@@ -14302,28 +14322,37 @@ function StockOutLorryPage({
         {col.label}
       </th>
     );
-    if (!loadingView) {
+    if (stage !== "verified") {
       return (
         <thead>
           <tr>
             {cols.map((col) => itemTh(col))}
-            <th scope="col">Prepared by{prepInfo}</th>
-            <th scope="col">{checkedLabel}{checkedInfo}</th>
+            <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
+            <th scope="col" style={tone}>{checkedLabel}{checkedInfo}</th>
           </tr>
         </thead>
       );
     }
+    const shade = { background: "#e2e8f0" };
     return (
       <thead>
         <tr>
           {cols.map((col) => itemTh(col, 2))}
           <th scope="colgroup" colSpan={2} style={{ textAlign: "center" }}>Preparing</th>
-          <th scope="colgroup" style={{ textAlign: "center", background: "#e2e8f0" }}>Loading</th>
+          <th scope="colgroup" style={{ textAlign: "center", ...shade }}>Loading</th>
+          {siteCheck && <th scope="colgroup" style={{ textAlign: "center" }}>Site Check</th>}
         </tr>
         <tr>
-          <th scope="col">Prepared by{prepInfo}</th>
-          <th scope="col">Checked by{prepInfo}</th>
-          <th scope="col" style={{ background: "#e2e8f0" }}>{checkedLabel}{checkedInfo}</th>
+          <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
+          <th scope="col" style={tone}>Checked by{prepInfo}</th>
+          {siteCheck ? (
+            <>
+              <th scope="col" style={{ ...tone, ...shade }}>Loading Checked by{prepInfo}</th>
+              <th scope="col" style={tone}>{checkedLabel}{checkedInfo}</th>
+            </>
+          ) : (
+            <th scope="col" style={{ ...tone, ...shade }}>{checkedLabel}{checkedInfo}</th>
+          )}
         </tr>
       </thead>
     );
@@ -15045,7 +15074,7 @@ function StockOutLorryPage({
                         </td>
                         );
                       })()}
-                      {loadingView && preparingCheckedCell(`panel|${group.model}`)}
+                      {earlierCheckedCells(`panel|${group.model}`)}
                       {checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
                     </tr>
                   );
@@ -15056,18 +15085,20 @@ function StockOutLorryPage({
         </div>
       )}
 
-      {/* Inverter / Battery (Preparing, Loading): one row per model with the Qty loaded, as the
-          panels (no scanning) */}
-      {(itemPick === "inverter" || itemPick === "battery") && !siteCheck && unitGroupsOf(itemPick).length > 0 && (() => {
+      {/* Inverter / Battery: one row per model with the Qty loaded, as the panels (Preparing,
+          Loading and Site Check; Site Check scans each unit on site below it) */}
+      {(itemPick === "inverter" || itemPick === "battery") && unitGroupsOf(itemPick).length > 0 && (() => {
         const cat = itemPick;
         const label = cat === "inverter" ? "Inverter" : "Battery";
         const editable = stage === "preparing" && pendingTxs.length > 0;
         return (
           <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
             <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for this lorry</h2>
-            <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
-              Count each {label.toLowerCase()} model loaded. Change Qty Loaded if the lorry is loaded differently.
-            </p>
+            {editable && (
+              <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
+                Count each {label.toLowerCase()} model loaded. Change Qty Loaded if the lorry is loaded differently.
+              </p>
+            )}
             <div className={styles.tableWrap}>
               <table className={`${styles.detailTable} ${styles.lorryTable}`}>
                 {/* Pcs: from the invoices (not edited), one shade darker */}
@@ -15155,7 +15186,7 @@ function StockOutLorryPage({
                             />
                           )}
                         </td>
-                        {loadingView && preparingCheckedCell(planKey)}
+                        {earlierCheckedCells(planKey)}
                         {checkedCell(planKey, `the ${group.model}`)}
                       </tr>
                     );
@@ -15478,10 +15509,10 @@ function StockOutLorryPage({
       )}
 
       {/* Site Check: the photos come after the scanner */}
-      {siteCheck && renderLoadingPhotoCard()}
+      {siteCheck && !pickedBulk && renderLoadingPhotoCard()}
 
       {/* Site Check: issues found at the customer's house (below the photos) */}
-      {siteCheck && txs.length > 0 && renderSiteIssues()}
+      {siteCheck && !pickedBulk && txs.length > 0 && renderSiteIssues()}
 
       {/* Mounting Structure card: the job page's Mounting Structure table, for the whole lorry */}
       {itemPick === "mounting" && txs.length > 0 && (
@@ -15509,16 +15540,11 @@ function StockOutLorryPage({
                 return (
                   <div className={styles.tableWrap}>
                     <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-                      <thead>
-                        <tr>
-                          <th scope="col" className={styles.num}>Index</th>
-                          <th scope="col">Customer</th>
-                          <th scope="col">Item</th>
-                          <th scope="col" className={styles.num}>Box Qty</th>
-                          <th scope="col" style={{ color: "var(--green)" }}>Packed by{prepInfo}</th>
-                          <th scope="col" style={{ color: "var(--green)", ...(stageProp === "verified" ? { background: "#e2e8f0" } : {}) }}>{checkedLabel}{checkedInfo}</th>
-                        </tr>
-                      </thead>
+                      {checklistHead(
+                        [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
+                        "Packed by",
+                        true,
+                      )}
                       <tbody>
                         {rows.map(({ tx, mt, box }, i) => {
                           // One customer's rows share one Index and Customer cell (merged down).
@@ -15541,7 +15567,8 @@ function StockOutLorryPage({
                               <td className={styles.num}>{box || "—"}</td>
                               {/* Who packed this item for the lorry (as below the table) */}
                               <td>{(signoff[mt.material] ?? lorryPackedBy[mt.material]) || "—"}</td>
-                              {/* Checked by (Loading Checked by) for this item: typed here, until Submit */}
+                              {earlierCheckedCells(mt.material)}
+                              {/* This stage's Checked by for this item: typed here, until Submit */}
                               {checkedCell(mt.material, `the ${mt.label.toLowerCase()}`)}
                             </tr>
                           );
@@ -15932,8 +15959,11 @@ function StockOutLorryPage({
         </div>
       )}
 
-      {/* Loading: the photos of the active card, below its table (Site Check: below the scanner) */}
-      {!siteCheck && renderLoadingPhotoCard()}
+      {/* Loading: the photos of the active card, below its table. Site Check: Panel / Inverter /
+          Battery have theirs below the scanner; Mounting Structure / Electrical Item / Special
+          Material below their table (with its Checked by), then the issues. */}
+      {(!siteCheck || pickedBulk) && renderLoadingPhotoCard()}
+      {siteCheck && pickedBulk && txs.length > 0 && renderSiteIssues()}
 
       {/* Checked by (Loading / Site Checked by) is a column on each item's rows, next to
           Prepared / Packed by: no single name for the lorry here any more. */}
