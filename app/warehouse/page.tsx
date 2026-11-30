@@ -13545,8 +13545,10 @@ function StockOutLorryPage({
   const qtyFor =
     pickedCustomer && (itemPick === "mounting" || itemPick === "electrical" || itemPick === "commercial") ? pickedCustomer : undefined;
   const qtyForName = qtyFor ? qtyFor.schedule?.customerName ?? qtyFor.party : "";
-  const groupBoxSummary = (groups: { label: string; parts: string[] }[], commercial: boolean) => {
-    const rows = txs
+  // The customer rows of the Electrical Item / Special Material table: each customer's groups
+  // with a box count or parts (else one row for the customer).
+  const bulkTableRows = (groups: { label: string; parts: string[] }[], commercial: boolean) =>
+    txs
       .filter((tx) => hasItem(tx, commercial ? "commercial" : "electrical"))
       .flatMap((tx) => {
         const entries = entriesByJob[tx.reference] ?? [];
@@ -13559,6 +13561,28 @@ function StockOutLorryPage({
         const older = commercial ? "" : jobVal(tx.reference, "electrical_box", "boxes");
         return [{ tx, item: older ? "All items" : "—", box: older }];
       });
+  // The customer rows of the Mounting Structure table: each customer's Rail and Hook rows.
+  const mountTableRows = () =>
+    txs
+      .filter((tx) => hasItem(tx, "mounting"))
+      .flatMap((tx) => {
+        const entries = (entriesByJob[tx.reference] ?? []).filter((entry) => entry.kind === "mounting_box");
+        const perItem = entries.some((entry) => entry.key === "rail" || entry.key === "hook");
+        const older = entries.find((entry) => entry.key === "boxes")?.value ?? "";
+        return mountTabs.map((mt, n) => {
+          const own = jobVal(tx.reference, "mounting_box", mountBoxKeyOf(mt.material));
+          // An older job has one count for all its mounting: shown once, on the first row.
+          const box = perItem ? own : n === 0 && older ? `${older} (all items)` : "";
+          return { tx, mt, box };
+        });
+      });
+  // Site Check: each customer row of these tables has its own Site Checked by
+  // ("<item>|<job>" / "<item>|<job>|<group>"); until one is typed it shows the lorry's older
+  // name for the item. Preparing and Loading keep one name per item for the lorry.
+  const customerRowKey = (itemKey: string, ref: string, group?: string) =>
+    siteCheck ? `${itemKey}|${ref}${group ? `|${group}` : ""}` : itemKey;
+  const groupBoxSummary = (groups: { label: string; parts: string[] }[], commercial: boolean) => {
+    const rows = bulkTableRows(groups, commercial);
     const packedKey = commercial ? "commercial" : "electrical";
     const packedBy = signoff[packedKey] ?? lorryPackedBy[packedKey];
     if (rows.length === 0) {
@@ -13594,8 +13618,13 @@ function StockOutLorryPage({
                   {/* Who prepared the lorry's electrical items / special material */}
                   <td>{packedBy || "—"}</td>
                   {earlierCheckedCells(packedKey)}
-                  {/* This stage's Checked by for these items: typed here, until Submit */}
-                  {checkedCell(packedKey, commercial ? "the special material" : "the electrical items")}
+                  {/* This stage's Checked by for these items: typed here, until Submit (Site Check:
+                      one per customer row) */}
+                  {checkedCell(
+                    customerRowKey(packedKey, tx.reference, item),
+                    `${item} for ${tx.schedule?.customerName ?? tx.party}`,
+                    packedKey,
+                  )}
                 </tr>
               );
             })}
@@ -14224,7 +14253,7 @@ function StockOutLorryPage({
   // compared only with that row's own Prepared / Packed by. Someone who packed the batteries may
   // check the panels.
   const checkKey = siteCheck ? "site_checked" : stage === "verified" ? "loading_checked" : "checked";
-  const checkerRows: { row: string; prepared: string }[] = [
+  const checkerRows: { row: string; prepared: string; fallback?: string }[] = [
     ...panelGroups.map((group) => ({
       row: `panel|${group.model}`,
       prepared: signoff[`panel|${group.model}`] ?? signoff.panel ?? lorryPackedBy.panel ?? "",
@@ -14235,25 +14264,47 @@ function StockOutLorryPage({
         prepared: signoff[`${cat}|${group.model}`] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "",
       })),
     ),
-    ...(txs.some((tx) => hasItem(tx, "mounting")) ? (["mounting_rail", "mounting_hook"] as const) : []).map((row) => ({
-      row,
-      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-    })),
-    ...(txs.some((tx) => hasItem(tx, "electrical")) ? ["electrical"] : []).map((row) => ({
-      row,
-      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-    })),
-    ...(txs.some((tx) => hasItem(tx, "commercial")) ? ["commercial"] : []).map((row) => ({
-      row,
-      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-    })),
+    ...(siteCheck
+      ? [
+          ...mountTableRows().map(({ tx, mt }) => ({
+            row: customerRowKey(mt.material, tx.reference),
+            fallback: mt.material,
+            prepared: signoff[mt.material] ?? lorryPackedBy[mt.material] ?? "",
+          })),
+          ...([false, true] as const).flatMap((commercial) => {
+            const itemKey = commercial ? "commercial" : "electrical";
+            return bulkTableRows(commercial ? COMMERCIAL_GROUPS : ELECTRICAL_GROUPS, commercial).map(({ tx, item }) => ({
+              row: customerRowKey(itemKey, tx.reference, item),
+              fallback: itemKey,
+              prepared: signoff[itemKey] ?? lorryPackedBy[itemKey] ?? "",
+            }));
+          }),
+        ]
+      : [
+          ...(txs.some((tx) => hasItem(tx, "mounting")) ? (["mounting_rail", "mounting_hook"] as const) : []).map((row) => ({
+            row,
+            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+          })),
+          ...(txs.some((tx) => hasItem(tx, "electrical")) ? ["electrical"] : []).map((row) => ({
+            row,
+            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+          })),
+          ...(txs.some((tx) => hasItem(tx, "commercial")) ? ["commercial"] : []).map((row) => ({
+            row,
+            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+          })),
+        ]),
   ];
+  // A row's checker: its own name, else its item's lorry-wide one, else the older one name for
+  // the lorry, else whoever is signed in and presses Submit.
+  const checkerOf = ({ row, fallback }: { row: string; fallback?: string }) =>
+    signoff[`${checkKey}:${row}`] || (fallback ? signoff[`${checkKey}:${fallback}`] : "") || signoff[checkKey] || signedInName;
   const sameChecker = Array.from(
     new Set(
       checkerRows
-        .filter(({ row, prepared }) => {
-          const checker = signoff[`${checkKey}:${row}`] || signoff[checkKey] || signedInName;
-          return prepared.trim() !== "" && checker.trim() !== "" && personKey(checker) === personKey(prepared);
+        .filter((entry) => {
+          const checker = checkerOf(entry);
+          return entry.prepared.trim() !== "" && checker.trim() !== "" && personKey(checker) === personKey(entry.prepared);
         })
         .map(({ prepared }) => prepared.trim()),
     ),
@@ -14262,8 +14313,8 @@ function StockOutLorryPage({
   // else whoever is signed in and presses Submit). Each row may name a different one.
   const siteCheckerMissing =
     siteCheck && siteCheckers !== null
-      ? checkerRows.some(({ row }) => {
-          const checker = signoff[`${checkKey}:${row}`] || signoff[checkKey] || signedInName;
+      ? checkerRows.some((entry) => {
+          const checker = checkerOf(entry);
           return !checker.trim() || siteCheckerName(checker) === undefined;
         })
       : false;
@@ -14282,15 +14333,17 @@ function StockOutLorryPage({
   const checkedFallback =
     signoff[checkKey] ??
     (stage === "verified" ? "" : Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", "));
-  const checkedName = (row: string) => signoff[`${checkKey}:${row}`] ?? checkedFallback;
-  const checkedCell = (row: string, what: string) => {
+  // fallbackRow: the item's lorry-wide name, shown on a customer row until it has its own.
+  const checkedName = (row: string, fallbackRow?: string) =>
+    signoff[`${checkKey}:${row}`] ?? (fallbackRow ? signoff[`${checkKey}:${fallbackRow}`] : undefined) ?? checkedFallback;
+  const checkedCell = (row: string, what: string, fallbackRow?: string) => {
     const key = `${checkKey}:${row}`;
     return (
       // Loading: Loading Checked by is one shade darker (as the Pcs column).
       <td style={{ verticalAlign: "middle", ...(stageProp === "verified" ? { background: "#f1f5f9" } : {}) }}>
         <input
           type="text"
-          {...nameInput(key, checkedName(row), signoffLocked)}
+          {...nameInput(key, checkedName(row, fallbackRow), signoffLocked)}
           placeholder="—"
           maxLength={100}
           readOnly={signoffLocked}
@@ -15565,19 +15618,7 @@ function StockOutLorryPage({
             <div className={styles.mountPanel}>
               <p className={styles.itemDesc}>Tap a customer row above to enter their mounting structure.</p>
               {(() => {
-                const rows = txs
-                  .filter((tx) => hasItem(tx, "mounting"))
-                  .flatMap((tx) => {
-                    const entries = (entriesByJob[tx.reference] ?? []).filter((entry) => entry.kind === "mounting_box");
-                    const perItem = entries.some((entry) => entry.key === "rail" || entry.key === "hook");
-                    const older = entries.find((entry) => entry.key === "boxes")?.value ?? "";
-                    return mountTabs.map((mt, n) => {
-                      const own = jobVal(tx.reference, "mounting_box", mountBoxKeyOf(mt.material));
-                      // An older job has one count for all its mounting: shown once, on the first row.
-                      const box = perItem ? own : n === 0 && older ? `${older} (all items)` : "";
-                      return { tx, mt, box };
-                    });
-                  });
+                const rows = mountTableRows();
                 if (rows.length === 0) return <p className={styles.note}>No customer on this lorry has mounting structure.</p>;
                 return (
                   <div className={styles.tableWrap}>
@@ -15610,8 +15651,13 @@ function StockOutLorryPage({
                               {/* Who packed this item for the lorry (as below the table) */}
                               <td>{(signoff[mt.material] ?? lorryPackedBy[mt.material]) || "—"}</td>
                               {earlierCheckedCells(mt.material)}
-                              {/* This stage's Checked by for this item: typed here, until Submit */}
-                              {checkedCell(mt.material, `the ${mt.label.toLowerCase()}`)}
+                              {/* This stage's Checked by for this item: typed here, until Submit (Site
+                                  Check: one per customer row) */}
+                              {checkedCell(
+                                customerRowKey(mt.material, tx.reference),
+                                `the ${mt.label.toLowerCase()} for ${tx.schedule?.customerName ?? tx.party}`,
+                                mt.material,
+                              )}
                             </tr>
                           );
                         })}
