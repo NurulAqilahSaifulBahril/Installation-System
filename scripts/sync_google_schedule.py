@@ -610,10 +610,19 @@ def match_delivery_stop_fallback(name, phone, jobs):
     if len(hits) > 1:
         digits = re.sub(r'[^0-9]', '', phone or '')[-8:]
         if len(digits) >= 7:
-            hits = [
+            by_phone = [
                 j for j in hits
                 if digits in re.sub(r'[^0-9]', '', j.get('delivery_contact_number') or '')
             ]
+            if by_phone:
+                hits = by_phone
+    if len(hits) > 1:
+        # The site number decides between one owner's sites: "Hii Hiong Moe
+        # - 70" is "Hii Hiong Moe (No. 70)", not "Hii Hiong Moe - 2".
+        site_no = lambda t: set(re.findall(r'\b\d{1,3}[a-z]?\b', (t or '').lower()))
+        want = site_no(name)
+        if want:
+            hits = [j for j in hits if want & site_no(j.get('customer_name'))]
     return hits[0] if len(hits) == 1 else None
 
 def delivery_cell_dates(s):
@@ -1672,7 +1681,19 @@ def sync_schedule():
             current_week = strA
             continue
             
-        if 'DRIVER' in strA.upper() or 'LORRY' in strA.upper():
+        # A slot cell can carry its lorry too ("Lorry 1 :" / "30/11/2026 Mon
+        # @ 3pm" with a customer in col B) -- that is the run's first stop,
+        # not a header row, or the whole run is lost.
+        slot_with_lorry = (
+            'LORRY' in strA.upper()
+            and re.search(r'\d{1,2}/\d{1,2}', strA)
+            and strB and 'DRIVER' not in strB.upper()
+        )
+        if slot_with_lorry:
+            m_lorry = re.search(r'(Lorry\s*\d+)', strA, re.I)
+            if m_lorry:
+                current_lorry = m_lorry.group(1).strip()
+        elif 'DRIVER' in strA.upper() or 'LORRY' in strA.upper():
             # Each header starts a new run: take the driver it names (the
             # driver can also sit in col B, e.g. "DRIVER: TBC by KHAIRUL") and
             # never carry the previous block's driver or lorry over.
