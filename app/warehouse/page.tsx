@@ -12785,6 +12785,15 @@ const PANEL_BOX_SIZE = 36;
 type PanelLoadGroup = { model: string; total: number; customers: { name: string; qty: number }[] };
 
 // The lorry's panels by model (different wattages never share a box).
+// A panel line's model row: by brand and wattage ("650W JinkoSolar TIGER NEO 3.0 ..." and
+// "Jinko 650W" are the same panel, shown as "Jinko 650W").
+function panelGroupModel(lineModel: string | undefined): string {
+  const raw = (lineModel || "Panel").trim();
+  const watts = raw.match(/(\d{3})\s*W/i);
+  const brand = detectPanelBrand(raw);
+  return panelModelCode(raw) ?? (watts && brand !== "—" ? `${brand} ${watts[1]}W` : raw);
+}
+
 function panelLoadGroups(txs: StockTransaction[]): PanelLoadGroup[] {
   const groups = new Map<string, PanelLoadGroup>();
   txs.forEach((tx) => {
@@ -12794,10 +12803,7 @@ function panelLoadGroups(txs: StockTransaction[]): PanelLoadGroup[] {
       .forEach((line) => {
         // One row per panel model, by brand and wattage: "650W JinkoSolar TIGER NEO 3.0 ..." and
         // "Jinko 650W" are the same panel, shown as "Jinko 650W".
-        const raw = (line.model || "Panel").trim();
-        const watts = raw.match(/(\d{3})\s*W/i);
-        const brand = detectPanelBrand(raw);
-        const model = panelModelCode(raw) ?? (watts && brand !== "—" ? `${brand} ${watts[1]}W` : raw);
+        const model = panelGroupModel(line.model);
         const group = groups.get(model) ?? { model, total: 0, customers: [] };
         group.total += line.qty ?? 0;
         const cust = group.customers.find((c) => c.name === name);
@@ -14261,6 +14267,26 @@ function StockOutLorryPage({
   // Inverters / batteries: the same checklist table as the panels (no scanning); checked when no
   // model is short.
   const unitGroupsOf = (cat: "inverter" | "battery") => (cat === "inverter" ? inverterGroups : batteryGroups);
+  // Site Check: each model row's serials scanned on site (scanner or photo), in scan order, by
+  // the model of the invoice line the scan was saved to (else the first model). A picked
+  // customer: only theirs.
+  const siteSerialsByModel = (cat: "panel" | "inverter" | "battery") => {
+    const groups = cat === "panel" ? panelGroups : unitGroupsOf(cat);
+    const out = new Map<string, { tx: StockTransaction; scan: LorryScan }[]>(groups.map((group) => [group.model, []]));
+    if (groups.length === 0) return out;
+    (scanFor ? txs.filter((tx) => tx.reference === scanFor.reference) : txs).forEach((tx) => {
+      const lines = progressOf(tx).serialLines;
+      (scansByJob[tx.reference] ?? [])
+        .filter((scan) => scan.category === cat)
+        .forEach((scan) => {
+          const line = lines[scan.lineIdx]?.category === cat ? lines[scan.lineIdx] : lines.find((l) => l.category === cat);
+          const model =
+            cat === "panel" ? panelGroupModel(line?.model) : (line?.model || (cat === "inverter" ? "Inverter" : "Battery")).trim();
+          (out.get(model) ?? out.get(groups[0].model))!.push({ tx, scan });
+        });
+    });
+    return out;
+  };
   const unitChecklistDone = (cat: "inverter" | "battery") =>
     unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlan, cat, group, loadSuggest).short === 0);
   // Who prepared them: recorded once, when its table is first opened on Preparing (as the panels').
@@ -14302,17 +14328,22 @@ function StockOutLorryPage({
   // compared only with that row's own Prepared / Packed by. Someone who packed the batteries may
   // check the panels.
   const checkKey = siteCheck ? "site_checked" : stage === "verified" ? "loading_checked" : "checked";
+  const modelPrepared = (cat: "panel" | "inverter" | "battery", model: string) =>
+    signoff[`${cat}|${model}`] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
   const checkerRows: { row: string; prepared: string; fallback?: string }[] = [
-    ...panelGroups.map((group) => ({
-      row: `panel|${group.model}`,
-      prepared: signoff[`panel|${group.model}`] ?? signoff.panel ?? lorryPackedBy.panel ?? "",
-    })),
-    ...(["inverter", "battery"] as const).flatMap((cat) =>
-      unitGroupsOf(cat).map((group) => ({
-        row: `${cat}|${group.model}`,
-        prepared: signoff[`${cat}|${group.model}`] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "",
-      })),
-    ),
+    // Site Check: one row per serial scanned on site (its own Site Checked by), under its model.
+    ...(siteCheck
+      ? (["panel", "inverter", "battery"] as const).flatMap((cat) =>
+          Array.from(siteSerialsByModel(cat).entries()).flatMap(([model, rows]) =>
+            rows.map(({ scan }) => ({ row: `${cat}|${scan.code}`, prepared: modelPrepared(cat, model) })),
+          ),
+        )
+      : [
+          ...panelGroups.map((group) => ({ row: `panel|${group.model}`, prepared: modelPrepared("panel", group.model) })),
+          ...(["inverter", "battery"] as const).flatMap((cat) =>
+            unitGroupsOf(cat).map((group) => ({ row: `${cat}|${group.model}`, prepared: modelPrepared(cat, group.model) })),
+          ),
+        ]),
     ...mountTableRows().map(({ tx, mt }) => ({
       row: customerRowKey(mt.material, tx.reference),
       fallback: mt.material,
@@ -14444,12 +14475,13 @@ function StockOutLorryPage({
   // Preparing: Prepared by, Checked by. Loading: under "Preparing" (Prepared by, Checked by) and
   // "Loading" (Loading Checked by). Site Check: those, then "Site Check" (Site Checked by).
   // preparedLabel: "Packed by" for mounting / electrical / special material; green: their colour.
-  // noChecked (Preparing): no Checked by column (it is typed on the customer's own card).
+  // noChecked (Preparing): no Checked by column. removeCol: a last column for ✕ (Site Check serials).
   const checklistHead = (
     cols: { label: string; num?: boolean; shaded?: boolean }[],
     preparedLabel = "Prepared by",
     green = false,
     noChecked = false,
+    removeCol = false,
   ) => {
     const tone = green ? { color: "var(--green)" } : {};
     const itemTh = (col: (typeof cols)[number], rowSpan?: number) => (
@@ -14482,6 +14514,7 @@ function StockOutLorryPage({
           <th scope="colgroup" colSpan={2} style={{ textAlign: "center" }}>Preparing</th>
           <th scope="colgroup" style={{ textAlign: "center", ...shade }}>Loading</th>
           {siteCheck && <th scope="colgroup" style={{ textAlign: "center" }}>Site Check</th>}
+          {removeCol && <th scope="col" rowSpan={2} aria-label="Remove" style={{ width: "40px" }} />}
         </tr>
         <tr>
           <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
@@ -14679,178 +14712,103 @@ function StockOutLorryPage({
     );
   };
 
-  // Panel / Inverter / Battery serials (Site Check): one table below the photos. On top, the codes
-  // read from the photo just taken (not added yet, ✕ to drop one, then Add); below, every serial
-  // recorded for the item on the lorry (scanner or photo), ✕ removes a wrong one while the
-  // customer is not submitted yet.
-  const renderScannedTable = () => {
-                // A picked customer: only their scans.
-                const listTxs = scanFor ? txs.filter((tx) => tx.reference === scanFor.reference) : txs;
-                const scanned = listTxs.flatMap((tx) =>
-                  (scansByJob[tx.reference] ?? [])
-                    .filter((scan) => scan.category === itemPick)
-                    .map((scan) => ({ tx, scan })),
-                );
-                // Codes read from the photo just taken, not added yet (top of the table).
-                const pending = photoCodes && photoCodes.item === itemPick ? photoCodes.codes : [];
-                const dropPending = (code: string) =>
-                  setPhotoCodes((prev) => {
-                    if (!prev) return prev;
-                    const codes = prev.codes.filter((c) => c !== code);
-                    return codes.length > 0 ? { ...prev, codes } : null;
-                  });
-                return (
-                  <div style={{ marginTop: "12px" }}>
-                    <div className={styles.bankingFieldLabel}>
-                      Serial codes: {pickedLabel.toLowerCase()} ({scanned.length}
-                      {pending.length > 0 ? ` + ${pending.length} not added yet` : ""})
-                    </div>
-                    {scanned.length === 0 && pending.length === 0 ? (
-                      <p className={styles.note} style={{ margin: "4px 0 0" }}>Nothing scanned yet.</p>
-                    ) : pickedSerial ? (
-                      // Panel / Inverter / Battery: a table (Index, Serial Code, Brand, Quantity); the
-                      // ✕ after Quantity removes a wrong scan. A panel box shows its panel count.
-                      <div className={styles.tableWrap} style={{ marginTop: "6px" }}>
-                        <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-                          <thead>
-                            <tr>
-                              <th scope="col" className={styles.num}>Index</th>
-                              <th scope="col">Serial Code</th>
-                              <th scope="col">{pickedLabel} Brand</th>
-                              <th scope="col" className={styles.num}>Quantity</th>
-                              {!siteCheck && <th scope="col">Prepared by{prepInfo}</th>}
-                              <th scope="col">{checkedLabel}{checkedInfo}</th>
-                              <th scope="col" aria-label="Remove" />
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {pending.map((code) => (
-                              <tr key={`pending-${code}`} style={{ background: "#fffbeb" }}>
-                                <td className={styles.num}>—</td>
-                                <td>
-                                  {code}
-                                  <span style={{ display: "block", fontSize: "11px", color: "#b45309", fontWeight: 600 }}>
-                                    From photo · not added yet
-                                  </span>
-                                </td>
-                                <td>—</td>
-                                <td className={styles.num}>1</td>
-                                {!siteCheck && <td>—</td>}
-                                <td>—</td>
-                                <td style={{ textAlign: "center", width: "40px" }}>
-                                  <button
-                                    type="button"
-                                    onClick={() => dropPending(code)}
-                                    aria-label={`Remove ${code}`}
-                                    title="Remove this code"
-                                    style={{ border: 0, background: "transparent", cursor: "pointer", color: "#b91c1c", fontWeight: 700, padding: 0 }}
-                                  >
-                                    ✕
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                            {scanned.map(({ tx, scan }, i) => {
-                              const lines = progressOf(tx).serialLines;
-                              const line =
-                                lines[scan.lineIdx]?.category === itemPick
-                                  ? lines[scan.lineIdx]
-                                  : lines.find((l) => l.category === itemPick);
-                              const model = line?.model ?? "";
-                              const found = itemPick === "panel" ? detectPanelBrand(model) : detectInverterBrand(model);
-                              const brand =
-                                found !== "—"
-                                  ? found
-                                  : (itemPick === "panel"
-                                      ? tx.schedule?.panelBrand
-                                      : itemPick === "inverter"
-                                        ? tx.schedule?.inverterBrand
-                                        : "") || "—";
-                              return (
-                                <tr key={`${tx.reference}-${scan.code}`}>
-                                  <td className={styles.num}>{i + 1}</td>
-                                  <td>
-                                    {scan.code}
-                                    {scan.kind === "box" && <span style={{ color: "#555", fontSize: "11px" }}> (box)</span>}
-                                  </td>
-                                  <td>{brand}</td>
-                                  <td className={styles.num}>{scan.qty || 1}</td>
-                                  {/* Who prepared this unit (saved for the lorry as "<item>|<serial>"); starts
-                                      with who was recorded for the lorry's inverters / batteries */}
-                                  {!siteCheck && (() => {
-                                    const preparedKey = `${itemPick}|${scan.code}`;
-                                    const preparedName = signoff[preparedKey] ?? signoff[itemPick] ?? lorryPackedBy[itemPick] ?? "";
-                                    return (
-                                    <td style={{ verticalAlign: "middle" }}>
-                                      {stage === "verified" ? (
-                                        <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
-                                      ) : (
-                                        <input
-                                          type="text"
-                                          {...nameInput(preparedKey, preparedName, signoffLocked)}
-                                          placeholder="—"
-                                          maxLength={100}
-                                          readOnly={signoffLocked}
-                                          aria-label={signoffLocked ? `Prepared by for ${scan.code}` : `Prepared by for ${scan.code} (editable)`}
-                                          title={nameTitle(preparedKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared ${scan.code}`)}
-                                          style={{
-                                            width: "100%",
-                                            minWidth: "120px",
-                                            height: "32px",
-                                            boxSizing: "border-box",
-                                            padding: "6px 0",
-                                            border: "1px solid transparent",
-                                            outline: "none",
-                                            background: "transparent",
-                                            fontSize: "13px",
-                                            color: nameBad(preparedKey) ? "#b91c1c" : "#000",
-                                            fontWeight: 600,
-                                          }}
-                                        />
-                                      )}
-                                    </td>
-                                    );
-                                  })()}
-                                  {checkedCell(`${itemPick}|${scan.code}`, scan.code)}
-                                  <td style={{ textAlign: "center", width: "40px" }}>
-                                    {/* A submitted customer's scans can no longer be removed (Site Check: once
-                                        checked on site) */}
-                                    {(siteCheck ? !loadedRefs.has(tx.reference) : tx.status !== "Verified") && (
-                                      <button
-                                        type="button"
-                                        onClick={() => removeScan(tx.reference, scan.code)}
-                                        aria-label={`Remove ${scan.code}`}
-                                        title="Remove this scan"
-                                        style={{ border: 0, background: "transparent", cursor: "pointer", color: "#b91c1c", fontWeight: 700, padding: 0 }}
-                                      >
-                                        ✕
-                                      </button>
-                                    )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : (
-                      <div style={{ marginTop: "6px" }}>
-                        {scanned.map(({ tx, scan }) => scanChip(tx.reference, scan, tx.status !== "Verified", tx.schedule?.customerName ?? tx.party))}
-                      </div>
-                    )}
-                    {pending.length > 0 && (
-                      <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
-                        <button type="button" className={styles.btnActionPrimary} onClick={() => addPhotoCodes(itemPick, pending)}>
-                          Add {pending.length} code{pending.length === 1 ? "" : "s"}
-                        </button>
-                        <button type="button" className={styles.btnActionGhost} onClick={() => setPhotoCodes(null)}>
-                          Discard
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
+  // Site Check: a model row's serials, in the model's table. A grey "<Item> details" header row
+  // (Index, Serial Code, Customer, Site Checked by), then one row per serial with its own Site
+  // Checked by and ✕ (until the customer is submitted). The first model also lists the codes read
+  // from the photo just taken, not added yet (yellow, ✕ to drop one; Add / Discard below the table).
+  // itemCols: the model row's item columns (the serial rows' empty middle spans that many).
+  const photoPending = (cat: string) => (photoCodes && photoCodes.item === cat ? photoCodes.codes : []);
+  const dropPending = (code: string) =>
+    setPhotoCodes((prev) => {
+      if (!prev) return prev;
+      const codes = prev.codes.filter((c) => c !== code);
+      return codes.length > 0 ? { ...prev, codes } : null;
+    });
+  const removeBtn = (label: string, onClick: () => void) => (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={`Remove ${label}`}
+      title="Remove"
+      style={{ border: 0, background: "transparent", cursor: "pointer", color: "#b91c1c", fontWeight: 700, padding: 0 }}
+    >
+      ✕
+    </button>
+  );
+  const siteSerialRows = (
+    cat: "panel" | "inverter" | "battery",
+    model: string,
+    serials: { tx: StockTransaction; scan: LorryScan }[],
+    itemCols: number,
+    first: boolean,
+  ) => {
+    const pending = first ? photoPending(cat) : [];
+    if (serials.length === 0 && pending.length === 0) return null;
+    const label = cat === "panel" ? "Panel" : cat === "inverter" ? "Inverter" : "Battery";
+    const head = { fontSize: "11px", fontWeight: 700, color: "#475569", background: "#f1f5f9", padding: "4px 8px" };
+    return (
+      <>
+        <tr>
+          <th scope="col" className={styles.num} style={head}>
+            <span style={{ display: "block", fontStyle: "italic", color: "#0f172a", textAlign: "left" }}>{label} details</span>
+            Index
+          </th>
+          <th scope="col" style={{ ...head, verticalAlign: "bottom" }}>Serial Code</th>
+          <th scope="col" style={{ ...head, verticalAlign: "bottom" }}>Customer</th>
+          <td colSpan={itemCols} style={{ background: "#f1f5f9" }} />
+          <th scope="col" style={{ ...head, verticalAlign: "bottom" }}>Site Checked by</th>
+          <td style={{ background: "#f1f5f9" }} />
+        </tr>
+        {serials.map(({ tx, scan }, i) => (
+          <tr key={`${model}-${tx.reference}-${scan.code}`}>
+            <td className={styles.num}>{i + 1}</td>
+            <td>
+              {scan.code}
+              {scan.kind === "box" && <span style={{ color: "#555", fontSize: "11px" }}> (box of {scan.qty || 1})</span>}
+            </td>
+            <td>{customerDisplayName(tx.schedule?.customerName ?? tx.party)}</td>
+            <td colSpan={itemCols} />
+            {checkedCell(`${cat}|${scan.code}`, scan.code)}
+            <td style={{ textAlign: "center", width: "40px" }}>
+              {/* Once the customer is checked on site, a scan can no longer be removed */}
+              {!loadedRefs.has(tx.reference) && removeBtn(scan.code, () => removeScan(tx.reference, scan.code))}
+            </td>
+          </tr>
+        ))}
+        {pending.map((code) => (
+          <tr key={`pending-${code}`} style={{ background: "#fffbeb" }}>
+            <td className={styles.num}>—</td>
+            <td>{code}</td>
+            <td style={{ fontSize: "11px", color: "#b45309", fontWeight: 600 }}>From photo · not added yet</td>
+            <td colSpan={itemCols} />
+            <td>—</td>
+            <td style={{ textAlign: "center", width: "40px" }}>{removeBtn(code, () => dropPending(code))}</td>
+          </tr>
+        ))}
+      </>
+    );
   };
+  // Add / Discard under the table while the photo's codes are not added yet.
+  const photoPendingButtons = (cat: "panel" | "inverter" | "battery") => {
+    const pending = photoPending(cat);
+    if (!siteCheck || pending.length === 0) return null;
+    return (
+      <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
+        <button type="button" className={styles.btnActionPrimary} onClick={() => addPhotoCodes(cat, pending)}>
+          Add {pending.length} code{pending.length === 1 ? "" : "s"}
+        </button>
+        <button type="button" className={styles.btnActionGhost} onClick={() => setPhotoCodes(null)}>
+          Discard
+        </button>
+      </div>
+    );
+  };
+  // The model row's Site Checked by cell on Site Check: how many are scanned on site.
+  const siteProgressCell = (done: number, total: number) => (
+    <td style={{ verticalAlign: "middle", fontWeight: 700, color: done >= total ? "var(--green)" : "#b45309", whiteSpace: "nowrap" }}>
+      Scanned {done} / {total}
+    </td>
+  );
 
   // Loading / Site Check: take photos of the active card's items on the lorry.
   const renderLoadingPhotoCard = () => (
@@ -14975,8 +14933,13 @@ function StockOutLorryPage({
                 {siteCheck && photoNote && !photoReading && (
                   <p className={styles.note} style={{ margin: "8px 0 0", color: "#b45309" }}>{photoNote}</p>
                 )}
-                {/* Site Check: the serials table (photo codes not added yet on top) */}
-                {siteCheck && (itemPick === "panel" || itemPick === "inverter" || itemPick === "battery") && renderScannedTable()}
+                {/* Site Check: the codes read from the photo are in the table above (yellow rows) */}
+                {siteCheck && pickedSerial && photoPending(itemPick).length > 0 && (
+                  <p className={styles.note} style={{ margin: "8px 0 0", color: "#b45309" }}>
+                    {photoPending(itemPick).length} code{photoPending(itemPick).length === 1 ? "" : "s"} read from the photo: check them
+                    in the table above (yellow), then press Add.
+                  </p>
+                )}
                 {loadingPhotoView && (
                   <div
                     className={styles.bankingReceiptBackdrop}
@@ -15258,14 +15221,22 @@ function StockOutLorryPage({
           <div className={styles.tableWrap}>
             <table className={`${styles.detailTable} ${styles.lorryTable}`}>
               {/* Panel Pcs: from the invoices (not edited), one shade darker */}
-              {checklistHead([
-                { label: "Panel Model" },
-                { label: "Panel Pcs", num: true, shaded: true },
-                { label: "Box Qty", num: true },
-                { label: "Loose Qty", num: true },
-              ])}
+              {checklistHead(
+                [
+                  { label: "Panel Model" },
+                  { label: "Panel Pcs", num: true, shaded: true },
+                  { label: "Box Qty", num: true },
+                  { label: "Loose Qty", num: true },
+                ],
+                "Prepared by",
+                false,
+                false,
+                siteCheck,
+              )}
               <tbody>
-                {panelGroups.map((group) => {
+                {panelGroups.map((group, groupIndex) => {
+                  const serials = siteCheck ? siteSerialsByModel("panel").get(group.model) ?? [] : [];
+                  const serialCount = serials.reduce((sum, { scan }) => sum + (scan.qty || 1), 0);
                   const editable = stage === "preparing" && pendingTxs.length > 0;
                   const load = panelPlanLoad(panelPlan, group, loadSuggest);
                   const qtyInput = (field: "box" | "loose", value: number) =>
@@ -15299,7 +15270,8 @@ function StockOutLorryPage({
                       value
                     );
                   return (
-                    <tr key={group.model}>
+                    <Fragment key={group.model}>
+                    <tr>
                       <td>
                         <strong>{group.model}</strong>
                         {load.short > 0 && (
@@ -15352,13 +15324,18 @@ function StockOutLorryPage({
                         );
                       })()}
                       {earlierCheckedCells(`panel|${group.model}`)}
-                      {checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
+                      {/* Site Check: the progress here; each serial below has its own Site Checked by */}
+                      {siteCheck ? siteProgressCell(serialCount, group.total) : checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
+                      {siteCheck && <td />}
                     </tr>
+                    {siteCheck && siteSerialRows("panel", group.model, serials, 4, groupIndex === 0)}
+                    </Fragment>
                   );
                 })}
               </tbody>
             </table>
           </div>
+          {photoPendingButtons("panel")}
         </div>
       )}
 
@@ -15379,20 +15356,28 @@ function StockOutLorryPage({
             <div className={styles.tableWrap}>
               <table className={`${styles.detailTable} ${styles.lorryTable}`}>
                 {/* Pcs: from the invoices (not edited), one shade darker */}
-                {checklistHead([
-                  { label: `${label} Model` },
-                  { label: `${label} Pcs`, num: true, shaded: true },
-                  { label: "Qty Loaded", num: true },
-                ])}
+                {checklistHead(
+                  [
+                    { label: `${label} Model` },
+                    { label: `${label} Pcs`, num: true, shaded: true },
+                    { label: "Qty Loaded", num: true },
+                  ],
+                  "Prepared by",
+                  false,
+                  false,
+                  siteCheck,
+                )}
                 <tbody>
-                  {unitGroupsOf(cat).map((group) => {
+                  {unitGroupsOf(cat).map((group, groupIndex) => {
                     const planKey = `${cat}|${group.model}`;
+                    const serials = siteCheck ? siteSerialsByModel(cat).get(group.model) ?? [] : [];
                     const load = unitPlanLoad(unitPlan, cat, group, loadSuggest);
                     // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
                     // who was recorded for the lorry's inverters / batteries.
                     const preparedName = signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
                     return (
-                      <tr key={group.model}>
+                      <Fragment key={group.model}>
+                      <tr>
                         <td>
                           <strong>{group.model}</strong>
                           {load.short > 0 && (
@@ -15466,13 +15451,18 @@ function StockOutLorryPage({
                           )}
                         </td>
                         {earlierCheckedCells(planKey)}
-                        {checkedCell(planKey, `the ${group.model}`)}
+                        {/* Site Check: the progress here; each serial below has its own Site Checked by */}
+                        {siteCheck ? siteProgressCell(serials.length, group.total) : checkedCell(planKey, `the ${group.model}`)}
+                        {siteCheck && <td />}
                       </tr>
+                      {siteCheck && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
+                      </Fragment>
                     );
                   })}
                 </tbody>
               </table>
             </div>
+            {photoPendingButtons(cat)}
           </div>
         );
       })()}
