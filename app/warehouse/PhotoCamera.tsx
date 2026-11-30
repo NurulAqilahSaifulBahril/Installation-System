@@ -29,11 +29,16 @@ export function PhotoCamera({
   title,
   onCapture,
   onClose,
+  onFrame,
 }: {
   title: string;
   onCapture: (dataUrl: string) => void;
   onClose: () => void;
+  // The photo at the camera's full resolution (before it is made smaller to save), e.g. to read
+  // the serial barcodes on it. With it the camera also asks for a sharper picture.
+  onFrame?: (frame: HTMLCanvasElement) => void;
 }) {
+  const highRes = Boolean(onFrame);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [facing, setFacing] = useState<Facing>("environment");
   const [error, setError] = useState<string | null>(null);
@@ -49,7 +54,12 @@ export function PhotoCamera({
       try {
         if (!navigator.mediaDevices?.getUserMedia) throw new DOMException("No camera support", "NotFoundError");
         try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing } }, audio: false });
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: highRes
+              ? { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+              : { facingMode: { ideal: facing } },
+            audio: false,
+          });
         } catch (err) {
           const name = err instanceof DOMException ? err.name : "";
           if (name === "NotAllowedError" || name === "SecurityError") throw err;
@@ -74,11 +84,18 @@ export function PhotoCamera({
       cancelled = true;
       stream?.getTracks().forEach((track) => track.stop());
     };
-  }, [facing]);
+  }, [facing, highRes]);
 
   function shoot() {
     const video = videoRef.current;
     if (!video || !video.videoWidth) return;
+    if (onFrame) {
+      const full = document.createElement("canvas");
+      full.width = video.videoWidth;
+      full.height = video.videoHeight;
+      full.getContext("2d")?.drawImage(video, 0, 0);
+      onFrame(full);
+    }
     const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
     const canvas = document.createElement("canvas");
     canvas.width = Math.round(video.videoWidth * scale);

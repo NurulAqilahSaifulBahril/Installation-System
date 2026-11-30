@@ -413,3 +413,88 @@ export async function startSerialScanner(video: HTMLVideoElement, onRead: (codes
     },
   };
 }
+
+// Every serial barcode in a photo already taken (Site Check photos): the whole picture with the
+// browser's own reader where there is one, else ZXing on overlapping horizontal strips (plain and
+// auto-contrast, both binarizers), then the picture turned a quarter for a label shot upright.
+// Code 128 / Code 39 only, as the live scanner.
+export async function readCodesFromPhoto(photo: HTMLCanvasElement): Promise<string[]> {
+  const found: string[] = [];
+  const add = (raw: string | undefined) => {
+    const v = (raw ?? "").trim();
+    if (v && !found.includes(v)) found.push(v);
+  };
+  const sw = photo.width;
+  const sh = photo.height;
+  if (!sw || !sh) return found;
+
+  const BD = (window as unknown as { BarcodeDetector?: { new (o: { formats: string[] }): Detector; getSupportedFormats: () => Promise<string[]> } })
+    .BarcodeDetector;
+  if (BD) {
+    try {
+      const supported = await BD.getSupportedFormats();
+      const usable = ["code_128", "code_39"].filter((f) => supported.includes(f));
+      if (usable.includes("code_128")) {
+        // The browser's reader finds every code, in any direction, in one go.
+        const codes = await new BD({ formats: usable }).detect(photo);
+        codes?.forEach((c) => add(c.rawValue));
+        if (found.length > 0) return found;
+      }
+    } catch {
+      // ZXing below
+    }
+  }
+
+  const zx = await import("@zxing/library");
+  const hints = new Map();
+  hints.set(zx.DecodeHintType.TRY_HARDER, true);
+  hints.set(zx.DecodeHintType.POSSIBLE_FORMATS, [zx.BarcodeFormat.CODE_128, zx.BarcodeFormat.CODE_39]);
+  const reader = new zx.MultiFormatReader();
+  reader.setHints(hints);
+  const strip = document.createElement("canvas");
+  const sctx = strip.getContext("2d", { willReadFrequently: true });
+  if (!sctx) return found;
+
+  // One picture (the photo, or the photo turned a quarter) read in overlapping strips: ZXing
+  // returns one code per try, so a label with several codes needs several strips.
+  const readPicture = (source: CanvasImageSource, pw: number, ph: number) => {
+    const windows: [number, number][] = [[0, 1]];
+    for (let top = 0; top <= 0.75; top += 0.125) windows.push([top, 0.25]);
+    for (const [top, height] of windows) {
+      const y = Math.round(ph * top);
+      const hh = Math.max(32, Math.min(ph - y, Math.round(ph * height)));
+      strip.width = pw;
+      strip.height = hh;
+      sctx.drawImage(source, 0, y, pw, hh, 0, 0, pw, hh);
+      for (const enhance of [false, true]) {
+        const img = sctx.getImageData(0, 0, pw, hh);
+        if (enhance) {
+          const levels = measureLevels(img.data);
+          if (levels) applyLevels(img.data, levels);
+        }
+        const px = new Int32Array(pw * hh);
+        for (let i = 0, j = 0; j < px.length; i += 4, j++) px[j] = (0xff << 24) | (img.data[i] << 16) | (img.data[i + 1] << 8) | img.data[i + 2];
+        try {
+          const lum = new zx.RGBLuminanceSource(px, pw, hh);
+          add(reader.decode(new zx.BinaryBitmap(enhance ? new zx.HybridBinarizer(lum) : new zx.GlobalHistogramBinarizer(lum))).getText());
+        } catch {
+          // nothing in this strip
+        }
+      }
+    }
+  };
+  readPicture(photo, sw, sh);
+  if (found.length === 0) {
+    const turned = document.createElement("canvas");
+    turned.width = sh;
+    turned.height = sw;
+    const tctx = turned.getContext("2d");
+    if (tctx) {
+      tctx.translate(sh, 0);
+      tctx.rotate(Math.PI / 2);
+      tctx.drawImage(photo, 0, 0);
+      readPicture(turned, sh, sw);
+    }
+  }
+  return found;
+}

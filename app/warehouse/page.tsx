@@ -4,6 +4,7 @@ import AdminTab from "./AdminTab";
 import { PO_ITEM_TYPE_OPTIONS, UploadDoButton, poDay, useDoFiles, type DoFile } from "./DoFiles";
 import { cameraErrorMessage, openCameraStream } from "./camera";
 import SerialCamera from "./SerialCamera";
+import { readCodesFromPhoto } from "./serial-scanner";
 import PoVerificationPage from "./PoVerification";
 import { DownloadReportButton, reportFileName } from "./ReportDownload";
 import { DeliveryOrderDialog } from "./DeliveryOrder";
@@ -2222,11 +2223,6 @@ function Dashboard({
       )}
       <StockOutLorryPage
         signedInName={username}
-        isAdmin={isAdmin}
-        preparerNames={preparerNamesOf(verifications, [
-          stockOutLorryKey(outLorryView.day, outLorryView.driver, outLorryView.plate, outLorryView.runId),
-          ...outLorryView.txIds.map((id) => transactions.find((t) => t.id === id)?.reference ?? ""),
-        ])}
         onOpenJobDialog={(txId, kind) => setLorryDialog({ txId, kind })}
         driver={outLorryView.driver}
         plate={outLorryView.plate}
@@ -12967,18 +12963,11 @@ function StockOutLorryPage({
   onBack,
   onOpenReport,
   signedInName = "",
-  preparerNames = [],
-  isAdmin = false,
 }: {
-  // Admin: on Loading, Preparing's names (Prepared / Packed / Checked by) can still be edited
-  // until Loading's Submit.
-  isAdmin?: boolean;
   // The day's Stock Out Report (opened on the Stock Out list).
   onOpenReport?: () => void;
   // Who is signed in (presses Submit, so is the checker).
   signedInName?: string;
-  // Who prepared / packed this lorry and its customers (saved records).
-  preparerNames?: string[];
   driver: string;
   plate: string;
   // The Stock Out tab it was opened from.
@@ -13096,9 +13085,9 @@ function StockOutLorryPage({
   // Each customer's panel / inverter / battery lines and how many units of each are scanned:
   // loose units by their line, then the panel boxes shared out over the panel lines (as on the
   // job page).
-  const progressOf = (tx: StockTransaction) => {
+  const progressOf = (tx: StockTransaction, byJob: Record<string, LorryScan[]> = scansByJob) => {
     const serialLines = txLines(tx).filter((line) => line.serialised && (line.qty ?? 0) > 0);
-    const scans = scansByJob[tx.reference] ?? [];
+    const scans = byJob[tx.reference] ?? [];
     const loose = serialLines.map((_, i) => scans.filter((scan) => scan.kind === "serial" && scan.lineIdx === i).length);
     let pool = scans.filter((scan) => scan.kind === "box").reduce((sum, scan) => sum + scan.qty, 0);
     const scanned = serialLines.map((line, i) => {
@@ -13109,8 +13098,8 @@ function StockOutLorryPage({
     });
     return { serialLines, scanned };
   };
-  const needOf = (tx: StockTransaction, cat: string) => {
-    const { serialLines, scanned } = progressOf(tx);
+  const needOf = (tx: StockTransaction, cat: string, byJob: Record<string, LorryScan[]> = scansByJob) => {
+    const { serialLines, scanned } = progressOf(tx, byJob);
     return serialLines.reduce((sum, line, i) => (line.category === cat ? sum + Math.max(0, (line.qty ?? 0) - scanned[i]) : sum), 0);
   };
   const unitsNeeded = (tx: StockTransaction, cat: string) =>
@@ -13282,7 +13271,7 @@ function StockOutLorryPage({
   // loaded typed, saved for the lorry as "unit_plan".
   const [unitPlan, setUnitPlan] = useState<Record<string, string>>({});
   // Site Check issues (broken, not delivered, ...): saved for the lorry as "site_issue".
-  const [siteIssues, setSiteIssues] = useState<{ id: string; item: string; qty: string; issue: string }[]>([]);
+  const [siteIssues, setSiteIssues] = useState<{ id: string; item: string; model: string; qty: string; issue: string }[]>([]);
   const siteIssuesEdited = useRef(false);
   // Saved lorry quantities, read once; then saved (after a short pause) whenever one changes.
   const mountLoaded = useRef(false);
@@ -13299,13 +13288,14 @@ function StockOutLorryPage({
         const signoffs: Record<string, string> = {};
         const plan: Record<string, string> = {};
         const units: Record<string, string> = {};
-        const issues: { id: string; item: string; qty: string; issue: string }[] = [];
+        const issues: { id: string; item: string; model: string; qty: string; issue: string }[] = [];
         (data?.entries ?? []).forEach((entry) => {
           if (entry.kind === "panel_plan") plan[entry.key] = entry.value;
           if (entry.kind === "unit_plan") units[entry.key] = entry.value;
           if (entry.kind === "site_issue") {
-            const [id, item, issue] = entry.key.split("|");
-            if (id && item && issue) issues.push({ id, item, issue, qty: entry.value });
+            // "<id>|<item>|<issue>|<model>" (older issues have no model).
+            const [id, item, issue, ...model] = entry.key.split("|");
+            if (id && item && issue) issues.push({ id, item, issue, model: model.join("|"), qty: entry.value });
           }
           if (entry.kind === "mounting_part") parts[entry.key] = entry.value;
           if (entry.kind === "mounting_box") box = entry.value;
@@ -13392,7 +13382,11 @@ function StockOutLorryPage({
     const timer = setTimeout(() => {
       const entries = siteIssues
         .filter((row) => row.item && row.issue && Number(row.qty) > 0)
-        .map((row) => ({ kind: "site_issue" as const, key: `${row.id}|${row.item}|${row.issue}`, value: String(Math.round(Number(row.qty))) }));
+        .map((row) => ({
+          kind: "site_issue" as const,
+          key: `${row.id}|${row.item}|${row.issue}${row.model ? `|${row.model}` : ""}`,
+          value: String(Math.round(Number(row.qty))),
+        }));
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -13578,7 +13572,8 @@ function StockOutLorryPage({
                   <td className={styles.num}>{box || "—"}</td>
                   {/* Who prepared the lorry's electrical items / special material */}
                   <td>{packedBy || "—"}</td>
-                  <td>{checkedName(packedKey) || "—"}</td>
+                  {/* Checked by (Loading Checked by) for these items: typed here, until Submit */}
+                  {checkedCell(packedKey, commercial ? "the special material" : "the electrical items")}
                 </tr>
               );
             })}
@@ -13688,10 +13683,9 @@ function StockOutLorryPage({
   const loadingLocked = stage === "verified" && txs.length > 0 && txs.every((tx) => loadedRefs.has(tx.reference));
   // The sign-off names can no longer be changed.
   const signoffLocked = preparingLocked || loadingLocked;
-  // Admin on Loading (before its Submit): Preparing's names can be edited too.
-  const adminNameEdit = isAdmin && stageProp === "verified" && !loadingLocked;
-  // Preparing's names show as text on Loading (an admin can still type over them).
-  const prepNamesTextOnly = stage === "verified" && !adminNameEdit;
+  // Preparing's names (Prepared / Packed / Checked by) show as text on Loading: nobody edits them
+  // there; only Loading's own Loading Checked by is typed.
+  const prepNamesTextOnly = stage === "verified";
   // Stock Out › Loading: the tables follow Preparing, and every quantity is shown as text (no box).
   const qtyTextOnly = stage === "verified";
   // Stock Out › Loading: Preparing's Packed / Prepared by names are shown as text only; Loading's
@@ -13990,6 +13984,64 @@ function StockOutLorryPage({
 
   const handleScanRef = useRef<(code?: string) => void>(() => {});
   handleScanRef.current = (code?: string) => handleScan(code);
+  // Site Check photo of Panel / Inverter / Battery: the serial barcodes read from it, listed with
+  // a ✕ to drop a wrong one before they are added (as scans, one customer after another).
+  const [photoCodes, setPhotoCodes] = useState<{ item: string; codes: string[] } | null>(null);
+  const [photoReading, setPhotoReading] = useState(false);
+  const [photoNote, setPhotoNote] = useState<string | null>(null);
+  async function readPhotoCodes(item: string, frame: HTMLCanvasElement) {
+    setPhotoReading(true);
+    setPhotoNote(null);
+    setPhotoCodes(null);
+    const codes = await readCodesFromPhoto(frame).catch(() => [] as string[]);
+    setPhotoReading(false);
+    if (codes.length === 0) {
+      setPhotoNote("No serial barcode found in this photo. Take it closer, with the label flat and in focus, or use the scanner.");
+      return;
+    }
+    setPhotoCodes({ item, codes });
+  }
+  // The listed codes as Site Check scans of the item: each goes to the next customer that still
+  // needs one (as the scanner does); one already recorded on the lorry is skipped.
+  function addPhotoCodes(item: string, codes: string[]) {
+    const work: Record<string, LorryScan[]> = { ...scansByJob };
+    const added: { job: string; scan: LorryScan }[] = [];
+    const skipped: string[] = [];
+    codes.forEach((code) => {
+      const dup = txs.some((tx) => (work[tx.reference] ?? []).some((scan) => scan.code.toLowerCase() === code.toLowerCase()));
+      const target = dup ? undefined : scanTxs.find((tx) => needOf(tx, item, work) > 0);
+      if (!target) {
+        skipped.push(code);
+        return;
+      }
+      const { serialLines, scanned } = progressOf(target, work);
+      const lineIdx = serialLines.findIndex((line, i) => line.category === item && scanned[i] < (line.qty ?? 0));
+      if (lineIdx < 0) {
+        skipped.push(code);
+        return;
+      }
+      const scan: LorryScan = { kind: "serial", category: item, lineIdx, code, qty: 1 };
+      work[target.reference] = [...(work[target.reference] ?? []), scan];
+      added.push({ job: target.reference, scan });
+    });
+    setScansByJob(work);
+    setPhotoCodes(null);
+    setFeedback(
+      added.length === 0
+        ? { type: "warning", message: `⚠️ Nothing added: ${skipped.join(", ")} already recorded, or every customer already has all the units.` }
+        : skipped.length > 0
+          ? { type: "warning", message: `✅ Added ${added.length} from the photo. ⚠️ Not added (already recorded or not needed): ${skipped.join(", ")}` }
+          : { type: "success", message: `✅ Added ${added.length} serial${added.length === 1 ? "" : "s"} from the photo.` },
+    );
+    added.forEach(({ job, scan }) => {
+      void saveScan(job, scan).then((error) => {
+        if (!error) return;
+        dropLocal(job, scan.code);
+        setFeedback({ type: "error", message: `❌ ${scan.code}: ${error}` });
+      });
+    });
+  }
+
   function handleScan(codeToTest?: string) {
     const code = (codeToTest ?? barcodeInput).trim();
     if (!code || !pickedSerial) return;
@@ -14140,25 +14192,44 @@ function StockOutLorryPage({
   const allScanned = pendingTxs.length > 0 && missing.length === 0;
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  // Checked by must be a different person from Prepared / Packed by: the checker is whoever is
-  // signed in (pressing Submit) and the name typed in this page's Checked by.
+  // Checked by must be a different person from Prepared / Packed by, row by row: each row's
+  // checker (the name typed in its Checked by, else whoever is signed in and presses Submit) is
+  // compared only with that row's own Prepared / Packed by. Someone who packed the batteries may
+  // check the panels.
   const checkKey = siteCheck ? "site_checked" : stage === "verified" ? "loading_checked" : "checked";
-  const sameChecker = sameCheckerNames(
-    [
-      signedInName,
-      ...Object.entries(signoff)
-        .filter(([key]) => key === checkKey || key.startsWith(`${checkKey}:`))
-        .map(([, name]) => name),
-    ],
-    [
-      ...preparerNames,
-      ...Object.entries(lorryPackedBy)
-        .filter(([material]) => PREPARER_MATERIALS.has(material))
-        .map(([, name]) => name),
-      ...Object.entries(signoff)
-        .filter(([key]) => !isCheckedKey(key))
-        .map(([, name]) => name),
-    ],
+  const checkerRows: { row: string; prepared: string }[] = [
+    ...panelGroups.map((group) => ({
+      row: `panel|${group.model}`,
+      prepared: signoff[`panel|${group.model}`] ?? signoff.panel ?? lorryPackedBy.panel ?? "",
+    })),
+    ...(["inverter", "battery"] as const).flatMap((cat) =>
+      unitGroupsOf(cat).map((group) => ({
+        row: `${cat}|${group.model}`,
+        prepared: signoff[`${cat}|${group.model}`] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "",
+      })),
+    ),
+    ...(txs.some((tx) => hasItem(tx, "mounting")) ? (["mounting_rail", "mounting_hook"] as const) : []).map((row) => ({
+      row,
+      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+    })),
+    ...(txs.some((tx) => hasItem(tx, "electrical")) ? ["electrical"] : []).map((row) => ({
+      row,
+      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+    })),
+    ...(txs.some((tx) => hasItem(tx, "commercial")) ? ["commercial"] : []).map((row) => ({
+      row,
+      prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
+    })),
+  ];
+  const sameChecker = Array.from(
+    new Set(
+      checkerRows
+        .filter(({ row, prepared }) => {
+          const checker = signoff[`${checkKey}:${row}`] || signoff[checkKey] || signedInName;
+          return prepared.trim() !== "" && checker.trim() !== "" && personKey(checker) === personKey(prepared);
+        })
+        .map(({ prepared }) => prepared.trim()),
+    ),
   );
   const checkerOk = sameChecker.length === 0;
 
@@ -14212,39 +14283,11 @@ function StockOutLorryPage({
   const loadingView = stage === "verified" && !siteCheck;
   const preparingCheckedFallback =
     signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
-  const preparingCheckedCell = (row: string) => {
-    const key = `checked:${row}`;
-    const name = signoff[key] ?? preparingCheckedFallback;
-    if (!adminNameEdit) {
-      return <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{name || "—"}</td>;
-    }
-    return (
-      <td style={{ verticalAlign: "middle" }}>
-        <input
-          type="text"
-          {...nameInput(key, name, false)}
-          placeholder="—"
-          maxLength={100}
-          aria-label="Preparing Checked by (editable)"
-          title={nameTitle(key, "Admin: type to change who checked this on Preparing")}
-          style={{
-            width: "100%",
-            minWidth: "120px",
-            height: "32px",
-            boxSizing: "border-box",
-            padding: "6px 0",
-            verticalAlign: "middle",
-            border: "1px solid transparent",
-            outline: "none",
-            background: "transparent",
-            fontSize: "13px",
-            color: nameBad(key) ? "#b91c1c" : "#000",
-            fontWeight: 600,
-          }}
-        />
-      </td>
-    );
-  };
+  const preparingCheckedCell = (row: string) => (
+    <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
+      {(signoff[`checked:${row}`] ?? preparingCheckedFallback) || "—"}
+    </td>
+  );
   // A checklist table's header: the item columns, then Prepared by / Checked by (on Loading,
   // grouped under Preparing, with Loading Checked by under Loading).
   const checklistHead = (cols: { label: string; num?: boolean; shaded?: boolean }[]) => {
@@ -14299,43 +14342,96 @@ function StockOutLorryPage({
     const issuesLocked = txs.every((tx) => loadedRefs.has(tx.reference));
     // The items on this lorry (its cards), as the Item choices.
     const itemChoices = lorryCards.filter((card) => card.count > 0).map((card) => card.label);
-    const update = (id: string, patch: Partial<{ item: string; qty: string; issue: string }>) => {
+    // An active card: only its own issues, and a new one is for that item (no Item column).
+    // No card picked: every issue on the lorry, with its Item.
+    const cardLabel = itemPick === "all" ? "" : lorryCards.find((card) => card.id === itemPick)?.label ?? "";
+    const shownIssues = cardLabel ? siteIssues.filter((row) => row.item === cardLabel) : siteIssues;
+    // The models of an item on this lorry, as the Model choices: panel / inverter / battery models
+    // from its tables, the mounting / electrical / special material groups.
+    const modelsOf = (label: string): string[] => {
+      const id = lorryCards.find((card) => card.label === label)?.id;
+      if (id === "panel") return panelGroups.map((group) => group.model);
+      if (id === "inverter" || id === "battery") return unitGroupsOf(id).map((group) => group.model);
+      if (id === "mounting") return mountTabs.map((mt) => mt.label);
+      if (id === "electrical") return ELECTRICAL_GROUPS.map((group) => group.label);
+      if (id === "commercial") return COMMERCIAL_GROUPS.map((group) => group.label);
+      return [];
+    };
+    const update = (id: string, patch: Partial<{ item: string; model: string; qty: string; issue: string }>) => {
       siteIssuesEdited.current = true;
       setSiteIssues((prev) => prev.map((row) => (row.id === id ? { ...row, ...patch } : row)));
     };
     const cell = { padding: "6px 8px", border: "1px solid #cbd5e1", borderRadius: "6px", fontSize: "13px", color: "#000", background: "#fff", height: "32px", boxSizing: "border-box" as const };
     return (
       <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-        <h2 className={styles.inspectCardTitle}>Issues</h2>
-        {siteIssues.length === 0 ? (
+        <h2 className={styles.inspectCardTitle}>{cardLabel ? `${cardLabel} Issues` : "Issues"}</h2>
+        {shownIssues.length === 0 ? (
           <p className={styles.note} style={{ margin: "0 0 8px" }}>
-            {issuesLocked ? "No issue reported." : "No issue. Add one if an item is broken, not delivered or wrong."}
+            {issuesLocked
+              ? "No issue reported."
+              : cardLabel
+                ? `No issue. Add one if a ${cardLabel.toLowerCase()} item is broken, not delivered or wrong.`
+                : "No issue. Add one if an item is broken, not delivered or wrong."}
           </p>
         ) : (
           <div className={styles.tableWrap}>
             <table className={`${styles.detailTable} ${styles.lorryTable}`}>
               <thead>
                 <tr>
-                  <th scope="col">Item</th>
+                  <th scope="col">Model</th>
                   <th scope="col" className={styles.num}>Qty</th>
                   <th scope="col">Issue</th>
                   {!issuesLocked && <th scope="col" aria-label="Remove" />}
                 </tr>
               </thead>
               <tbody>
-                {siteIssues.map((row) => (
+                {shownIssues.map((row) => (
                   <tr key={row.id}>
+                    {/* Model: an active card lists its own models; with no card, the models of every
+                        item on the lorry, grouped by item (choosing one sets the item too) */}
                     <td style={{ verticalAlign: "middle" }}>
                       {issuesLocked ? (
-                        row.item
-                      ) : (
-                        <select aria-label="Item" value={row.item} onChange={(e) => update(row.id, { item: e.target.value })} style={{ ...cell, width: "100%" }}>
+                        <>
+                          {row.model || "—"}
+                          {!cardLabel && <span style={{ display: "block", fontSize: "11px", color: "#555" }}>{row.item}</span>}
+                        </>
+                      ) : cardLabel ? (
+                        <select aria-label="Model" value={row.model} onChange={(e) => update(row.id, { model: e.target.value })} style={{ ...cell, width: "100%" }}>
                           <option value="">Choose…</option>
-                          {Array.from(new Set([...itemChoices, ...(row.item ? [row.item] : [])])).map((label) => (
-                            <option key={label} value={label}>
-                              {label}
+                          {Array.from(new Set([...modelsOf(cardLabel), ...(row.model ? [row.model] : [])])).map((model) => (
+                            <option key={model} value={model}>
+                              {model}
                             </option>
                           ))}
+                        </select>
+                      ) : (
+                        <select
+                          aria-label="Model"
+                          value={row.item ? `${row.item}|${row.model}` : ""}
+                          onChange={(e) => {
+                            const [item, ...model] = e.target.value.split("|");
+                            update(row.id, { item, model: model.join("|") });
+                          }}
+                          style={{ ...cell, width: "100%" }}
+                        >
+                          <option value="">Choose…</option>
+                          {Array.from(new Set([...itemChoices, ...(row.item ? [row.item] : [])])).map((label) => {
+                            const models = Array.from(new Set([...modelsOf(label), ...(row.item === label && row.model ? [row.model] : [])]));
+                            return (
+                              <optgroup key={label} label={label}>
+                                {models.length === 0 ? (
+                                  <option value={`${label}|`}>{label}</option>
+                                ) : (
+                                  models.map((model) => (
+                                    <option key={model} value={`${label}|${model}`}>
+                                      {model}
+                                    </option>
+                                  ))
+                                )}
+                                {row.item === label && !row.model && models.length > 0 && <option value={`${label}|`}>{label} (no model)</option>}
+                              </optgroup>
+                            );
+                          })}
                         </select>
                       )}
                     </td>
@@ -14400,11 +14496,11 @@ function StockOutLorryPage({
               siteIssuesEdited.current = true;
               setSiteIssues((prev) => [
                 ...prev,
-                { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, item: "", qty: "1", issue: "" },
+                { id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, item: cardLabel, model: "", qty: "1", issue: "" },
               ]);
             }}
           >
-            + Add issue
+            {cardLabel ? `+ Add ${cardLabel} issue` : "+ Add issue"}
           </button>
         )}
       </div>
@@ -14430,6 +14526,11 @@ function StockOutLorryPage({
                   <PhotoCamera
                     title={`${loadingPhotoLabel} on the lorry`}
                     onClose={() => setLoadingCamOpen(false)}
+                    onFrame={
+                      siteCheck && (itemPick === "panel" || itemPick === "inverter" || itemPick === "battery")
+                        ? (frame) => void readPhotoCodes(itemPick, frame)
+                        : undefined
+                    }
                     onCapture={(photo) => {
                       setLoadingCamOpen(false);
                       void saveLoadingPhoto(itemPick, photo);
@@ -14521,6 +14622,62 @@ function StockOutLorryPage({
                   <p className={styles.note} style={{ margin: "6px 0 0" }}>
                     Take at least one photo of the {loadingPhotoLabel.toLowerCase()} on the lorry. Add as many as needed.
                   </p>
+                )}
+                {/* Site Check: the serials read from the photo just taken; ✕ drops a wrong one */}
+                {siteCheck && photoReading && (
+                  <p className={styles.note} style={{ margin: "8px 0 0" }}>Reading the serial codes in the photo…</p>
+                )}
+                {siteCheck && photoNote && !photoReading && (
+                  <p className={styles.note} style={{ margin: "8px 0 0", color: "#b45309" }}>{photoNote}</p>
+                )}
+                {siteCheck && photoCodes && photoCodes.item === itemPick && (
+                  <div style={{ marginTop: "10px" }}>
+                    <div className={styles.bankingFieldLabel}>Serial codes read from the photo ({photoCodes.codes.length})</div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "4px" }}>
+                      {photoCodes.codes.map((code) => (
+                        <span
+                          key={code}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            padding: "3px 10px",
+                            border: "1px solid var(--line)",
+                            borderRadius: "999px",
+                            background: "#fff",
+                            fontSize: "12px",
+                            fontFamily: "monospace",
+                            color: "#000",
+                          }}
+                        >
+                          {code}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhotoCodes((prev) => {
+                                if (!prev) return prev;
+                                const codes = prev.codes.filter((c) => c !== code);
+                                return codes.length > 0 ? { ...prev, codes } : null;
+                              })
+                            }
+                            aria-label={`Remove ${code}`}
+                            title="Remove this code"
+                            style={{ border: 0, background: "transparent", cursor: "pointer", color: "#b91c1c", fontWeight: 700, padding: 0 }}
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <div style={{ display: "flex", gap: "8px", marginTop: "8px" }}>
+                      <button type="button" className={styles.btnActionPrimary} onClick={() => addPhotoCodes(photoCodes.item, photoCodes.codes)}>
+                        Add {photoCodes.codes.length} code{photoCodes.codes.length === 1 ? "" : "s"}
+                      </button>
+                      <button type="button" className={styles.btnActionGhost} onClick={() => setPhotoCodes(null)}>
+                        Discard
+                      </button>
+                    </div>
+                  </div>
                 )}
                 {loadingPhotoView && (
                   <div
@@ -15384,7 +15541,8 @@ function StockOutLorryPage({
                               <td className={styles.num}>{box || "—"}</td>
                               {/* Who packed this item for the lorry (as below the table) */}
                               <td>{(signoff[mt.material] ?? lorryPackedBy[mt.material]) || "—"}</td>
-                              <td>{checkedName(mt.material) || "—"}</td>
+                              {/* Checked by (Loading Checked by) for this item: typed here, until Submit */}
+                              {checkedCell(mt.material, `the ${mt.label.toLowerCase()}`)}
                             </tr>
                           );
                         })}
