@@ -8735,6 +8735,8 @@ function HomeTab({
       Array.from(prepLorryJobs.entries()).flatMap(([lorry, refs]) => {
         const typed = unique([
           ...keys.map((k) => prepLorryEntries.find((e) => e.job === lorry && e.key === k)?.value || sampleLorrySignoffs(lorry)[k]),
+          // Packed by per customer row ("<key>|<job>" / "<key>|<job>|<group>").
+          ...prepLorryEntries.filter((e) => e.job === lorry && keys.some((k) => e.key.startsWith(`${k}|`))).map((e) => e.value),
           // Checked by is now one name per row ("checked:<row>").
           ...(keys.includes("checked")
             ? prepLorryEntries.filter((e) => e.job === lorry && e.key.startsWith("checked:")).map((e) => e.value)
@@ -12810,9 +12812,10 @@ function panelLoadGroups(txs: StockTransaction[]): PanelLoadGroup[] {
 // One model's load: the saved Box Qty / Loose Qty ("box|<model>", "loose|<model>"), else the
 // suggestion (full boxes, the rest loose). Short = fewer loaded than needed; spare = extra
 // panels loaded, which come back and are confirmed at Site Check.
-function panelPlanLoad(plan: Record<string, string>, group: PanelLoadGroup) {
+// suggest = false (Preparing, not submitted yet): nothing is filled in; what is not typed is 0.
+function panelPlanLoad(plan: Record<string, string>, group: PanelLoadGroup, suggest = true) {
   const num = (value: string | undefined, fallback: number) =>
-    value === undefined ? fallback : Math.max(0, Math.round(Number(value) || 0));
+    value === undefined ? (suggest ? fallback : 0) : Math.max(0, Math.round(Number(value) || 0));
   const box = num(plan[`box|${group.model}`], Math.floor(group.total / PANEL_BOX_SIZE));
   const loose = num(plan[`loose|${group.model}`], group.total % PANEL_BOX_SIZE);
   const loaded = box * PANEL_BOX_SIZE + loose;
@@ -12841,9 +12844,9 @@ function unitLoadGroups(txs: StockTransaction[], cat: "inverter" | "battery"): P
 }
 
 // One inverter / battery model's load: the saved Qty loaded, else what the invoices need.
-function unitPlanLoad(plan: Record<string, string>, cat: string, group: PanelLoadGroup) {
+function unitPlanLoad(plan: Record<string, string>, cat: string, group: PanelLoadGroup, suggest = true) {
   const value = plan[`${cat}|${group.model}`];
-  const loaded = value === undefined ? group.total : Math.max(0, Math.round(Number(value) || 0));
+  const loaded = value === undefined ? (suggest ? group.total : 0) : Math.max(0, Math.round(Number(value) || 0));
   return { loaded, short: Math.max(0, group.total - loaded), spare: Math.max(0, loaded - group.total) };
 }
 
@@ -13383,6 +13386,9 @@ function StockOutLorryPage({
   // The lorry's panels by model. Once a quantity is changed, every model's Box Qty and Loose Qty
   // are saved (so Site Check knows how many spare panels come back).
   const panelGroups = useMemo(() => panelLoadGroups(txs), [txs]);
+  // Preparing, not submitted yet: Box Qty, Loose Qty and Qty Loaded start empty (no suggestion);
+  // the storekeeper types what is loaded. Submitted lorries keep showing what was saved.
+  const loadSuggest = !(stage === "preparing" && txs.some((tx) => tx.status !== "Verified"));
   const inverterGroups = useMemo(() => unitLoadGroups(txs, "inverter"), [txs]);
   const batteryGroups = useMemo(() => unitLoadGroups(txs, "battery"), [txs]);
   // Inverter / battery Qty loaded: once one is changed, every model's is saved (as the panels').
@@ -13395,11 +13401,13 @@ function StockOutLorryPage({
           ["battery", batteryGroups],
         ] as const
       ).flatMap(([cat, groups]) =>
-        groups.map((group) => ({
-          kind: "unit_plan" as const,
-          key: `${cat}|${group.model}`,
-          value: String(unitPlanLoad(unitPlan, cat, group).loaded),
-        })),
+        groups
+          .filter((group) => loadSuggest || (unitPlan[`${cat}|${group.model}`] ?? "").trim() !== "")
+          .map((group) => ({
+            kind: "unit_plan" as const,
+            key: `${cat}|${group.model}`,
+            value: String(unitPlanLoad(unitPlan, cat, group, loadSuggest).loaded),
+          })),
       );
       void fetch("/api/warehouse/entries", {
         method: "PUT",
@@ -13435,11 +13443,11 @@ function StockOutLorryPage({
     if (!panelPlanLoaded.current) return;
     const timer = setTimeout(() => {
       const entries = panelGroups.flatMap((group) => {
-        const load = panelPlanLoad(panelPlan, group);
+        const load = panelPlanLoad(panelPlan, group, loadSuggest);
         return [
           { kind: "panel_plan" as const, key: `box|${group.model}`, value: String(load.box) },
           { kind: "panel_plan" as const, key: `loose|${group.model}`, value: String(load.loose) },
-        ];
+        ].filter(({ key }) => loadSuggest || (panelPlan[key] ?? "").trim() !== "");
       });
       void fetch("/api/warehouse/entries", {
         method: "PUT",
@@ -13585,15 +13593,47 @@ function StockOutLorryPage({
           return { tx, mt, box };
         });
       });
-  // Site Check: each customer row of these tables has its own Site Checked by
-  // ("<item>|<job>" / "<item>|<job>|<group>"); until one is typed it shows the lorry's older
-  // name for the item. Preparing and Loading keep one name per item for the lorry.
-  const customerRowKey = (itemKey: string, ref: string, group?: string) =>
-    siteCheck ? `${itemKey}|${ref}${group ? `|${group}` : ""}` : itemKey;
+  // Mounting Structure / Electrical Item / Special Material: each customer row has its own
+  // Packed by and Checked by ("<item>|<job>" / "<item>|<job>|<group>"), on every stage, so a
+  // name edited for one customer changes only that customer. Until one is typed, a row shows
+  // the lorry's older name for the item.
+  const customerRowKey = (itemKey: string, ref: string, group?: string) => `${itemKey}|${ref}${group ? `|${group}` : ""}`;
+  // Has anything been entered for this customer's row (a box count or a part quantity)?
+  const rowHasDetails = (itemKey: string, ref: string, group?: string) => {
+    const entries = entriesByJob[ref] ?? [];
+    if (itemKey === "electrical" || itemKey === "commercial") {
+      const groups = itemKey === "commercial" ? COMMERCIAL_GROUPS : ELECTRICAL_GROUPS;
+      const picked = groups.filter((g) => !group || g.label === group);
+      return (
+        picked.some((g) => jobVal(ref, "electrical_box", g.label).trim() !== "") ||
+        (itemKey === "electrical" && jobVal(ref, "electrical_box", "boxes").trim() !== "") ||
+        entries.some(
+          (entry) => entry.kind === "electrical_part" && picked.some((g) => g.parts.includes(entry.key)) && qtyOf(entry.value) > 0,
+        )
+      );
+    }
+    // Mounting: this tab's box count (or an older job's one count), or one of its parts.
+    const mt = mountTabs.find((tab) => tab.material === itemKey);
+    if (!mt) return false;
+    if (jobVal(ref, "mounting_box", mountBoxKeyOf(mt.material)).trim() !== "") return true;
+    if (jobVal(ref, "mounting_box", "boxes").trim() !== "") return true;
+    return entries.some(
+      (entry) =>
+        entry.kind === "mounting_part" &&
+        qtyOf(entry.value) > 0 &&
+        MOUNTING_SYSTEMS.some((system) =>
+          system.groups.some((g) => mt.groups.includes(g.label) && g.parts.some((part) => part.name === entry.key)),
+        ),
+    );
+  };
+  // A customer row's Packed / Prepared by: its own; else, once something is entered for that
+  // customer, the lorry's older name for the item; else nothing (no details, no name).
+  const packedNameOf = (itemKey: string, ref: string, group?: string) =>
+    signoff[customerRowKey(itemKey, ref, group)] ??
+    (rowHasDetails(itemKey, ref, group) ? signoff[itemKey] ?? lorryPackedBy[itemKey] ?? "" : "");
   const groupBoxSummary = (groups: { label: string; parts: string[] }[], commercial: boolean) => {
     const rows = bulkTableRows(groups, commercial);
     const packedKey = commercial ? "commercial" : "electrical";
-    const packedBy = signoff[packedKey] ?? lorryPackedBy[packedKey];
     if (rows.length === 0) {
       return <p className={styles.note}>No customer on this lorry has {commercial ? "special material" : "electrical items"}.</p>;
     }
@@ -13624,11 +13664,11 @@ function StockOutLorryPage({
                   )}
                   <td>{item}</td>
                   <td className={styles.num}>{box || "—"}</td>
-                  {/* Who prepared the lorry's electrical items / special material */}
-                  <td>{packedBy || "—"}</td>
-                  {earlierCheckedCells(packedKey)}
-                  {/* This stage's Checked by for these items: typed here, until Submit (Site Check:
-                      one per customer row) */}
+                  {/* Who packed this customer's group */}
+                  <td>{packedNameOf(packedKey, tx.reference, item) || "—"}</td>
+                  {earlierCheckedCells(customerRowKey(packedKey, tx.reference, item), packedKey)}
+                  {/* This stage's Checked by for these items, one per customer row: typed here only
+                      (not on the customer's own card) */}
                   {checkedCell(
                     customerRowKey(packedKey, tx.reference, item),
                     `${item} for ${tx.schedule?.customerName ?? tx.party}`,
@@ -14206,7 +14246,7 @@ function StockOutLorryPage({
   // Special Material tables.
   // Panels count as checked when every panel is scanned OR the lorry's panel boxes photo is taken.
   // Panels: no model short (boxes x 36 + loose covers what the invoices need).
-  const panelChecklistDone = panelGroups.length > 0 && panelGroups.every((group) => panelPlanLoad(panelPlan, group).short === 0);
+  const panelChecklistDone = panelGroups.length > 0 && panelGroups.every((group) => panelPlanLoad(panelPlan, group, loadSuggest).short === 0);
   // Who prepared the panels: recorded once, when the Panel table is first opened on Preparing
   // (for the lorry and on each customer with panels, as a full scan used to).
   const recordedPanelChecklist = useRef(false);
@@ -14222,7 +14262,7 @@ function StockOutLorryPage({
   // model is short.
   const unitGroupsOf = (cat: "inverter" | "battery") => (cat === "inverter" ? inverterGroups : batteryGroups);
   const unitChecklistDone = (cat: "inverter" | "battery") =>
-    unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlan, cat, group).short === 0);
+    unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlan, cat, group, loadSuggest).short === 0);
   // Who prepared them: recorded once, when its table is first opened on Preparing (as the panels').
   const recordedUnitChecklist = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -14273,36 +14313,19 @@ function StockOutLorryPage({
         prepared: signoff[`${cat}|${group.model}`] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "",
       })),
     ),
-    ...(siteCheck
-      ? [
-          ...mountTableRows().map(({ tx, mt }) => ({
-            row: customerRowKey(mt.material, tx.reference),
-            fallback: mt.material,
-            prepared: signoff[mt.material] ?? lorryPackedBy[mt.material] ?? "",
-          })),
-          ...([false, true] as const).flatMap((commercial) => {
-            const itemKey = commercial ? "commercial" : "electrical";
-            return bulkTableRows(commercial ? COMMERCIAL_GROUPS : ELECTRICAL_GROUPS, commercial).map(({ tx, item }) => ({
-              row: customerRowKey(itemKey, tx.reference, item),
-              fallback: itemKey,
-              prepared: signoff[itemKey] ?? lorryPackedBy[itemKey] ?? "",
-            }));
-          }),
-        ]
-      : [
-          ...(txs.some((tx) => hasItem(tx, "mounting")) ? (["mounting_rail", "mounting_hook"] as const) : []).map((row) => ({
-            row,
-            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-          })),
-          ...(txs.some((tx) => hasItem(tx, "electrical")) ? ["electrical"] : []).map((row) => ({
-            row,
-            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-          })),
-          ...(txs.some((tx) => hasItem(tx, "commercial")) ? ["commercial"] : []).map((row) => ({
-            row,
-            prepared: signoff[row] ?? lorryPackedBy[row] ?? "",
-          })),
-        ]),
+    ...mountTableRows().map(({ tx, mt }) => ({
+      row: customerRowKey(mt.material, tx.reference),
+      fallback: mt.material,
+      prepared: packedNameOf(mt.material, tx.reference),
+    })),
+    ...([false, true] as const).flatMap((commercial) => {
+      const itemKey = commercial ? "commercial" : "electrical";
+      return bulkTableRows(commercial ? COMMERCIAL_GROUPS : ELECTRICAL_GROUPS, commercial).map(({ tx, item }) => ({
+        row: customerRowKey(itemKey, tx.reference, item),
+        fallback: itemKey,
+        prepared: packedNameOf(itemKey, tx.reference, item),
+      }));
+    }),
   ];
   // A row's checker: its own name, else its item's lorry-wide one, else the older one name for
   // the lorry, else whoever is signed in and presses Submit.
@@ -14395,33 +14418,38 @@ function StockOutLorryPage({
   // before this stage's own Checked by (see checklistHead).
   const preparingCheckedFallback =
     signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
-  const preparingCheckedCell = (row: string) => (
+  const preparingCheckedCell = (row: string, fallbackRow?: string) => (
     <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
-      {(signoff[`checked:${row}`] ?? preparingCheckedFallback) || "—"}
+      {(signoff[`checked:${row}`] ?? (fallbackRow ? signoff[`checked:${fallbackRow}`] : undefined) ?? preparingCheckedFallback) || "—"}
     </td>
   );
   // Site Check: Loading's own Loading Checked by, view only (one shade darker, as on Loading).
-  const loadingCheckedCell = (row: string) => (
+  const loadingCheckedCell = (row: string, fallbackRow?: string) => (
     <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600, background: "#f1f5f9" }}>
-      {(signoff[`loading_checked:${row}`] ?? signoff.loading_checked) || "—"}
+      {(signoff[`loading_checked:${row}`] ??
+        (fallbackRow ? signoff[`loading_checked:${fallbackRow}`] : undefined) ??
+        signoff.loading_checked) ||
+        "—"}
     </td>
   );
   // The earlier stages' names on a row (view only), before this stage's own Checked by:
   // Loading shows Preparing's Checked by; Site Check also Loading's Loading Checked by.
-  const earlierCheckedCells = (row: string) => (
+  const earlierCheckedCells = (row: string, fallbackRow?: string) => (
     <>
-      {stage === "verified" && preparingCheckedCell(row)}
-      {siteCheck && loadingCheckedCell(row)}
+      {stage === "verified" && preparingCheckedCell(row, fallbackRow)}
+      {siteCheck && loadingCheckedCell(row, fallbackRow)}
     </>
   );
   // A checklist table's header: the item columns, then the names, cumulative by stage.
   // Preparing: Prepared by, Checked by. Loading: under "Preparing" (Prepared by, Checked by) and
   // "Loading" (Loading Checked by). Site Check: those, then "Site Check" (Site Checked by).
   // preparedLabel: "Packed by" for mounting / electrical / special material; green: their colour.
+  // noChecked (Preparing): no Checked by column (it is typed on the customer's own card).
   const checklistHead = (
     cols: { label: string; num?: boolean; shaded?: boolean }[],
     preparedLabel = "Prepared by",
     green = false,
+    noChecked = false,
   ) => {
     const tone = green ? { color: "var(--green)" } : {};
     const itemTh = (col: (typeof cols)[number], rowSpan?: number) => (
@@ -14441,7 +14469,7 @@ function StockOutLorryPage({
           <tr>
             {cols.map((col) => itemTh(col))}
             <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
-            <th scope="col" style={tone}>{checkedLabel}{checkedInfo}</th>
+            {!noChecked && <th scope="col" style={tone}>{checkedLabel}{checkedInfo}</th>}
           </tr>
         </thead>
       );
@@ -14471,10 +14499,12 @@ function StockOutLorryPage({
     );
   };
   // Prepared / Packed by under a table, with its Checked by beside it.
-  const signoffPair =(row: string, label: string, recorded: string) => (
+  // fallbackRow: the item's lorry-wide key, shown until this row has its own names.
+  // noChecked: Packed by only (the Checked by is typed in the lorry table's customer row).
+  const signoffPair = (row: string, label: string, recorded: string, fallbackRow?: string, noChecked = false) => (
     <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", columnGap: "20px" }}>
       {signoffField(row, label, recorded)}
-      {signoffField(`${checkKey}:${row}`, checkedLabel, checkedFallback)}
+      {!noChecked && signoffField(`${checkKey}:${row}`, checkedLabel, checkedName(row, fallbackRow))}
     </div>
   );
 
@@ -15223,7 +15253,7 @@ function StockOutLorryPage({
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
           <h2 className={styles.inspectCardTitle}>Panels for this lorry</h2>
           <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
-            One box holds {PANEL_BOX_SIZE} panels. Change Box Qty or Loose Qty if the lorry is loaded differently.
+            One box holds {PANEL_BOX_SIZE} panels. Type the Box Qty and Loose Qty loaded for each model.
           </p>
           <div className={styles.tableWrap}>
             <table className={`${styles.detailTable} ${styles.lorryTable}`}>
@@ -15237,7 +15267,7 @@ function StockOutLorryPage({
               <tbody>
                 {panelGroups.map((group) => {
                   const editable = stage === "preparing" && pendingTxs.length > 0;
-                  const load = panelPlanLoad(panelPlan, group);
+                  const load = panelPlanLoad(panelPlan, group, loadSuggest);
                   const qtyInput = (field: "box" | "loose", value: number) =>
                     editable ? (
                       <input
@@ -15246,7 +15276,9 @@ function StockOutLorryPage({
                         step={1}
                         inputMode="numeric"
                         aria-label={`${field === "box" ? "Box" : "Loose"} qty for ${group.model}`}
-                        value={panelPlan[`${field}|${group.model}`] ?? String(value)}
+                        // Not typed yet: empty (Preparing fills nothing in).
+                        value={panelPlan[`${field}|${group.model}`] ?? (loadSuggest ? String(value) : "")}
+                        placeholder="—"
                         onChange={(e) => {
                           const next = e.target.value.replace(/[^0-9]/g, "");
                           setPanelPlan((prev) => ({ ...prev, [`${field}|${group.model}`]: next }));
@@ -15341,7 +15373,7 @@ function StockOutLorryPage({
             <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for this lorry</h2>
             {editable && (
               <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
-                Count each {label.toLowerCase()} model loaded. Change Qty Loaded if the lorry is loaded differently.
+                Count each {label.toLowerCase()} model loaded and type it in Qty Loaded.
               </p>
             )}
             <div className={styles.tableWrap}>
@@ -15355,7 +15387,7 @@ function StockOutLorryPage({
                 <tbody>
                   {unitGroupsOf(cat).map((group) => {
                     const planKey = `${cat}|${group.model}`;
-                    const load = unitPlanLoad(unitPlan, cat, group);
+                    const load = unitPlanLoad(unitPlan, cat, group, loadSuggest);
                     // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
                     // who was recorded for the lorry's inverters / batteries.
                     const preparedName = signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
@@ -15381,7 +15413,9 @@ function StockOutLorryPage({
                               step={1}
                               inputMode="numeric"
                               aria-label={`Qty loaded for ${group.model}`}
-                              value={unitPlan[planKey] ?? String(load.loaded)}
+                              // Not typed yet: empty (Preparing fills nothing in).
+                              value={unitPlan[planKey] ?? (loadSuggest ? String(load.loaded) : "")}
+                              placeholder="—"
                               onChange={(e) => {
                                 const next = e.target.value.replace(/[^0-9]/g, "");
                                 setUnitPlan((prev) => ({ ...prev, [planKey]: next }));
@@ -15674,11 +15708,13 @@ function StockOutLorryPage({
                               )}
                               <td>{mt.label}</td>
                               <td className={styles.num}>{box || "—"}</td>
-                              {/* Who packed this item for the lorry (as below the table) */}
-                              <td>{(signoff[mt.material] ?? lorryPackedBy[mt.material]) || "—"}</td>
-                              {earlierCheckedCells(mt.material)}
+                              {/* Who packed this item for this customer */}
+                              <td>{packedNameOf(mt.material, tx.reference) || "—"}</td>
+                              {earlierCheckedCells(customerRowKey(mt.material, tx.reference), mt.material)}
                               {/* This stage's Checked by for this item: typed here, until Submit (Site
                                   Check: one per customer row) */}
+                              {/* This stage's Checked by, one per customer row: typed here only (not on
+                                  the customer's own card) */}
                               {checkedCell(
                                 customerRowKey(mt.material, tx.reference),
                                 `the ${mt.label.toLowerCase()} for ${tx.schedule?.customerName ?? tx.party}`,
@@ -15873,8 +15909,15 @@ function StockOutLorryPage({
                 style={{ width: "80px", minWidth: 0, height: "34px", flex: "none" }}
               />
             </div>
-            {/* Who packed this mounting tab for the lorry */}
-            {mountTabMaterial && signoffPair(mountTabMaterial, "Packed by", lorryPackedBy[mountTabMaterial] || "")}
+            {/* Who packed this mounting tab for this customer (their own names only) */}
+            {mountTabMaterial &&
+              signoffPair(
+                customerRowKey(mountTabMaterial, qtyFor.reference),
+                "Packed by",
+                packedNameOf(mountTabMaterial, qtyFor.reference),
+                mountTabMaterial,
+                true,
+              )}
           </div>
           )}
         </div>
@@ -15974,8 +16017,8 @@ function StockOutLorryPage({
                 style={{ width: "80px", minWidth: 0, height: "34px", flex: "none" }}
               />
             </div>
-            {/* Who prepared the lorry's electrical items: saved when a quantity is first entered */}
-            {signoffPair("electrical", "Prepared by", lorryPackedBy.electrical || "")}
+            {/* Who prepared this customer's electrical items (the group shown): their own names only */}
+            {signoffPair(customerRowKey("electrical", qtyFor.reference, elecGroup), "Prepared by", packedNameOf("electrical", qtyFor.reference, elecGroup), "electrical", true)}
           </div>
           )}
         </div>
@@ -16066,8 +16109,8 @@ function StockOutLorryPage({
                 style={{ width: "80px", minWidth: 0, height: "34px", flex: "none" }}
               />
             </div>
-            {/* Who prepared the lorry's special materials: saved when a quantity is first entered */}
-            {signoffPair("commercial", "Prepared by", lorryPackedBy.commercial || "")}
+            {/* Who prepared this customer's special material (the group shown): their own names only */}
+            {signoffPair(customerRowKey("commercial", qtyFor.reference, commGroup), "Prepared by", packedNameOf("commercial", qtyFor.reference, commGroup), "commercial", true)}
           </div>
           )}
         </div>
