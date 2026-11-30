@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { AuthError } from "@/lib/auth";
-import { requireUser, requireWriter } from "@/lib/warehouse-auth";
+import { requireUser } from "@/lib/warehouse-auth";
 import { queryProxy } from "@/lib/proxy-db";
 import { activeWarehouseUserNames, siteCheckerKeys, userNameKey } from "@/lib/warehouse-users";
 
@@ -117,19 +117,49 @@ const putSchema = z.object({
     .max(200),
 });
 
+// A "loading" user (view only: drivers) may still save their own Site Check part on a lorry:
+// Site Checked by names and Site Check issues. Nothing else.
+const SITE_CHECK_KINDS = new Set(["signoff", "site_issue"]);
+const isSiteCheckedKey = (key: string) => /^site_checked(:|$)/.test(key);
+
 export async function PUT(request: Request) {
   let user;
   try {
-    user = await requireWriter();
+    user = await requireUser();
   } catch (error) {
     return authFailure(error);
   }
   const parsed = putSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: "Invalid quantities." }, { status: 400 });
   const { job, kinds, entries } = parsed.data;
+  const siteOnly = user.role === "loading";
+  if (siteOnly && (!kinds.every((kind) => SITE_CHECK_KINDS.has(kind)) || !job.startsWith("lorry:"))) {
+    return NextResponse.json({ error: "Your access is view only (Loading)." }, { status: 403 });
+  }
 
   try {
     await ensureTable();
+    // Loading users: the lorry's other names must stay exactly as saved (only Site Checked by
+    // may be added, changed or cleared).
+    if (siteOnly && kinds.includes("signoff")) {
+      const saved = await queryProxy<{ entry_key: string; value: string }>(
+        "select entry_key, value from public.warehouse_job_entries where job_ref = $1 and kind = 'signoff'",
+        [job],
+      );
+      const sent = new Map(entries.filter((entry) => entry.kind === "signoff").map((entry) => [entry.key, entry.value]));
+      const touched = [
+        ...saved.filter((row) => !isSiteCheckedKey(row.entry_key) && sent.get(row.entry_key) !== row.value),
+        ...Array.from(sent.keys())
+          .filter((key) => !isSiteCheckedKey(key) && !saved.some((row) => row.entry_key === key))
+          .map((key) => ({ entry_key: key })),
+      ];
+      if (touched.length > 0) {
+        return NextResponse.json(
+          { error: "Your access only saves Site Checked by: the other names stay as they are." },
+          { status: 403 },
+        );
+      }
+    }
     // Prepared / Packed / Checked by: a name that is new or changed must be an active account
     // (Admin tab). Names saved earlier are kept as they are.
     const signoffs = entries.filter((entry) => entry.kind === "signoff");
