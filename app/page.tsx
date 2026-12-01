@@ -290,6 +290,11 @@ type DeliveryStopItems = {
   // This stop's remark: the notes under the name in col B plus the extra
   // stock in col M. "" = the sheet has none for this trip.
   remark?: string;
+  // Inverter / battery lines struck through in the sheet: cancelled or
+  // replaced (Tan Teck Choon: "1 X R5-7K-S2" struck under "1 X R5-8K-S2").
+  // Shown crossed out under the cell; never counted as stock to send.
+  inverterStruck?: string;
+  batteryStruck?: string;
 };
 
 // The warehouses a delivery run can depart from, kept as their own list below
@@ -12081,6 +12086,7 @@ function DeliveryPlanningView({
                         value: string,
                         label: string,
                         saveToJob: (text: string) => void,
+                        struck?: string,
                       ) => (
                         <td
                           className="rti-edit-cell rti-stop-item-cell"
@@ -12107,6 +12113,14 @@ function DeliveryPlanningView({
                             }}
                             aria-label={label}
                           />
+                          {struck ? (
+                            <s
+                              className="rti-stop-item-struck"
+                              title="Crossed out in the Google Sheet (cancelled)"
+                            >
+                              {struck}
+                            </s>
+                          ) : null}
                         </td>
                       );
 
@@ -12352,6 +12366,7 @@ function DeliveryPlanningView({
                             stopItem ? stopItem.inverter : inverterText(job),
                             `Inverter for ${displayName(job.customerName)}`,
                             (text) => onUpdateJob({ ...job, inverterBattery: text }),
+                            stopItem?.inverterStruck,
                           )}
 
                           {/* 7b. Battery */}
@@ -12364,6 +12379,7 @@ function DeliveryPlanningView({
                               : "",
                             `Battery for ${displayName(job.customerName)}`,
                             (text) => onUpdateJob({ ...job, battery: text }),
+                            stopItem?.batteryStruck,
                           )}
 
                           {/* 8. ETA (Date and Time estimating arrival) */}

@@ -6652,6 +6652,18 @@ tr.schedule-band.rti-team-6 .rti-total-pcs-tag {
   transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 
+/* Inverter / battery crossed out in the Google Sheet (cancelled), drawn above
+   under the live text the same way the sheet shows it. */
+.rti-stop-item-struck {
+  display: block;
+  white-space: pre-line;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 0 8px 6px;
+  color: var(--muted, #8a8f98);
+  text-decoration-color: #c0392b;
+}
+
 .rti-cell-textarea::-webkit-scrollbar {
   display: none;
 }

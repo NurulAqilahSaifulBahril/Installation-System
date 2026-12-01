@@ -785,6 +785,36 @@ def parse_delivery_stop_items(col_d, col_e, col_f):
     }
 
 
+def tidy_struck_text(text):
+    """After struck items are cut out: drop the blank lines and the "+" / "&"
+    joiners left with nothing on one side ("1 X H2-12K-LT2 / + / <struck ATS>")."""
+    # a lone "✅" is the tick of an item that was struck out
+    lines = [ln.rstrip() for ln in text.split('\n') if ln.replace('✅', '').strip()]
+    joiner = lambda ln: ln.strip() in ('+', '&')
+    out = []
+    for ln in lines:
+        if joiner(ln) and (not out or joiner(out[-1])):
+            continue
+        out.append(ln)
+    while out and joiner(out[-1]):
+        out.pop()
+    return '\n'.join(out)
+
+
+def live_cell(row, ref):
+    """A cell's text without its struck-through parts (cancelled items)."""
+    live = row.get('live') or {}
+    if ref in live:
+        return live[ref]
+    return row['cells'].get(ref, '')
+
+
+def struck_cell(row, ref):
+    """Only the struck-through parts of a cell: items cancelled in the sheet,
+    which the Delivery Schedule still shows, crossed out."""
+    return (row.get('struck') or {}).get(ref, '')
+
+
 def extract_all_sheet_rows():
     if not os.path.exists(LOCAL_XLSX):
         raise FileNotFoundError(f"Missing {LOCAL_XLSX}")
@@ -821,14 +851,77 @@ def extract_all_sheet_rows():
             del_target = 'xl/worksheets/sheet5.xml'
         print(f"Targeting worksheets: Installation={inst_target}, Delivery={del_target}")
 
+        # Strikethrough in the sheet means "cancelled / no longer used" -- e.g.
+        # Tan Teck Choon's inverter cell reads "1 X R5-8K-S2" over a struck
+        # "1 X R5-7K-S2". The xlsx keeps that either per run inside a rich-text
+        # cell (<r><rPr><strike/>) or on the whole cell via its style's font.
+        # shared_strings_live is the text with struck runs removed, and
+        # struck_styles the cell styles whose font is struck; only the
+        # inverter / battery columns read them (see live_cell).
+        def is_strike(el):
+            return el is not None and el.attrib.get('val', '1').lower() not in ('0', 'false')
+
         shared_strings = []
+        shared_strings_live = []
+        shared_strings_struck = []
         if 'xl/sharedStrings.xml' in z.namelist():
             with z.open('xl/sharedStrings.xml') as f:
                 for event, elem in ET.iterparse(f):
                     if elem.tag.endswith('}si'):
                         text = ''.join([t.text or '' for t in elem.iter() if t.tag.endswith('}t')])
+                        runs = [r for r in elem if r.tag.endswith('}r')]
+                        struck = ''
+                        live = text
+                        if runs:
+                            # Mark each character struck or not, then judge line by
+                            # line: a line is cancelled only when all of its text is
+                            # struck. A line with just a word struck ("1 X R6-10K-T2"
+                            # with "10K" struck) stays whole and live, never chopped.
+                            flags = []
+                            for run in runs:
+                                rpr = run.find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}rPr')
+                                run_text = ''.join([t.text or '' for t in run.iter() if t.tag.endswith('}t')])
+                                hit = rpr is not None and is_strike(rpr.find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}strike'))
+                                flags.extend((ch, hit) for ch in run_text)
+                            lines, cur = [], []
+                            for ch, hit in flags:
+                                if ch == '\n':
+                                    lines.append(cur)
+                                    cur = []
+                                else:
+                                    cur.append((ch, hit))
+                            lines.append(cur)
+                            live_lines, struck_lines = [], []
+                            for line in lines:
+                                line_text = ''.join(ch for ch, _ in line)
+                                marks = [hit for ch, hit in line if ch.strip() and ch != '✅']
+                                if marks and all(marks):
+                                    struck_lines.append(line_text)
+                                else:
+                                    live_lines.append(line_text)
+                            if struck_lines:
+                                live = tidy_struck_text('\n'.join(live_lines))
+                                struck = '\n'.join(struck_lines)
                         shared_strings.append(text)
+                        shared_strings_live.append(live)
+                        shared_strings_struck.append(tidy_struck_text(struck) if struck.strip() else '')
                         elem.clear()
+
+        struck_styles = set()
+        if 'xl/styles.xml' in z.namelist():
+            ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+            sroot = ET.fromstring(z.read('xl/styles.xml'))
+            fonts_el = sroot.find(f'{ns}fonts')
+            struck_fonts = set()
+            if fonts_el is not None:
+                for i, font in enumerate(fonts_el.findall(f'{ns}font')):
+                    if is_strike(font.find(f'{ns}strike')):
+                        struck_fonts.add(i)
+            xfs_el = sroot.find(f'{ns}cellXfs')
+            if xfs_el is not None:
+                for i, xf in enumerate(xfs_el.findall(f'{ns}xf')):
+                    if int(xf.attrib.get('fontId', '0')) in struck_fonts:
+                        struck_styles.add(str(i))
 
         def parse_worksheet(target_path, fill_merged_cols=''):
             rows = []
@@ -842,6 +935,8 @@ def extract_all_sheet_rows():
                     if elem.tag.endswith('}row'):
                         row_num = int(elem.attrib.get('r'))
                         cells = {}
+                        live = {}
+                        struck = {}
                         for c in elem.iter():
                             if c.tag.endswith('}c'):
                                 cell_ref = c.attrib.get('r')
@@ -849,12 +944,26 @@ def extract_all_sheet_rows():
                                 v_elem = c.find('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v')
                                 val = v_elem.text if v_elem is not None else None
                                 if val is not None:
+                                    live_val = val
+                                    struck_val = ''
                                     if cell_type == 's':
                                         idx = int(val)
-                                        val = shared_strings[idx] if idx < len(shared_strings) else val
+                                        if idx < len(shared_strings):
+                                            val = shared_strings[idx]
+                                            live_val = shared_strings_live[idx]
+                                            struck_val = shared_strings_struck[idx]
+                                        else:
+                                            live_val = val
+                                    if c.attrib.get('s') in struck_styles:
+                                        live_val = ''
+                                        struck_val = tidy_struck_text(val)
                                     cells[cell_ref] = val
+                                    if live_val != val:
+                                        live[cell_ref] = live_val
+                                    if struck_val:
+                                        struck[cell_ref] = struck_val
                         if cells:
-                            rows.append({'row': row_num, 'cells': cells})
+                            rows.append({'row': row_num, 'cells': cells, 'live': live, 'struck': struck})
                         elem.clear()
 
             # A vertically merged cell only stores its value in the top cell, so
@@ -982,7 +1091,7 @@ def sync_schedule():
         d = r['cells'].get(f"D{r['row']}", '')
         e_val = r['cells'].get(f"E{r['row']}", '')
         f_val = r['cells'].get(f"F{r['row']}", '')
-        g = r['cells'].get(f"G{r['row']}", '')
+        g = live_cell(r, f"G{r['row']}")  # inverter / battery: struck = cancelled
         i_val = r['cells'].get(f"I{r['row']}", '')
         j = r['cells'].get(f"J{r['row']}", '')
         k = r['cells'].get(f"K{r['row']}", '')
@@ -1666,7 +1775,7 @@ def sync_schedule():
         colC = c_map.get(f'C{r}', '')
         colD = c_map.get(f'D{r}', '')
         colE = c_map.get(f'E{r}', '')
-        colF = c_map.get(f'F{r}', '')
+        colF = live_cell(r_info, f'F{r}')  # inverter / battery: struck = cancelled
         colH = c_map.get(f'H{r}', '')
         colI = c_map.get(f'I{r}', '')
         colJ = c_map.get(f'J{r}', '')
@@ -1747,7 +1856,15 @@ def sync_schedule():
                     'instDate': str(colJ).strip() if colJ else '',
                     'instTeam': str(colK).strip() if colK else '',
                     'extraStock': str(colM).strip() if colM else '',
-                    'items': parse_delivery_stop_items(colD, colE, colF),
+                    'items': {
+                        **parse_delivery_stop_items(colD, colE, colF),
+                        # cancelled (struck) inverter / battery lines, shown crossed out
+                        **{
+                            f'{k}Struck': v
+                            for k, v in parse_delivery_stop_items('', '', struck_cell(r_info, f'F{r}')).items()
+                            if k in ('inverter', 'battery')
+                        },
+                    },
                 })
 
     if current_run and current_run['customers']:
