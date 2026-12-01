@@ -13319,7 +13319,7 @@ function StockOutLorryPage({
       cancelled = true;
     };
   }, []);
-  // What is typed in a name box that is not (yet) a registered name: shown in red, not saved,
+  // What is typed in a name box that is not (yet) a registered name: shown in blue, not saved,
   // and dropped when the box is left.
   const [nameDraft, setNameDraft] = useState<Record<string, string>>({});
   // The names as saved (kept when saving again even if no longer a registered account).
@@ -13524,25 +13524,13 @@ function StockOutLorryPage({
       ? { [`${cat}|${model}`]: unitPlan[`${cat}|${model}|${tx.reference}`] }
       : {}) as Record<string, string>,
   });
-  const panelHasCustomerPlan = (model: string) =>
-    txs.some((tx) => panelPlan[`box|${model}|${tx.reference}`] !== undefined || panelPlan[`loose|${model}|${tx.reference}`] !== undefined);
   const unitHasCustomerPlan = (cat: string, model: string) => txs.some((tx) => unitPlan[`${cat}|${model}|${tx.reference}`] !== undefined);
-  // The lorry's plans as every lorry figure reads them: a model with customer values = their sum.
-  const panelPlanLorry: Record<string, string> = { ...panelPlan };
-  panelGroups.forEach((group) => {
-    if (!panelHasCustomerPlan(group.model)) return;
-    let box = 0;
-    let loose = 0;
-    txs.forEach((tx) => {
-      const view = customerPanelView(tx, group.model);
-      if (view.group.total === 0 && Object.keys(view.plan).length === 0) return;
-      const load = panelPlanLoad(view.plan, view.group, loadSuggest);
-      box += load.box;
-      loose += load.loose;
-    });
-    panelPlanLorry[`box|${group.model}`] = String(box);
-    panelPlanLorry[`loose|${group.model}`] = String(loose);
-  });
+  // Panels: Box / Loose Qty are the lorry's only (typed on the lorry view; a picked customer row
+  // shows them as the total for the lorry's customers). Older per-customer values are dropped
+  // (their sum was already saved as the lorry's).
+  const panelPlanLorry: Record<string, string> = Object.fromEntries(
+    Object.entries(panelPlan).filter(([key]) => !isCustomerPlanKey(key)),
+  );
   const unitPlanLorry: Record<string, string> = { ...unitPlan };
   (
     [
@@ -13624,8 +13612,7 @@ function StockOutLorryPage({
             { kind: "panel_plan" as const, key: `box|${group.model}`, value: String(load.box) },
             { kind: "panel_plan" as const, key: `loose|${group.model}`, value: String(load.loose) },
           ].filter(({ key }) => loadSuggest || (panelPlanLorry[key] ?? "").trim() !== "");
-        })
-        .concat(customerPlanEntries(panelPlan, "panel_plan"));
+        });
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -14038,7 +14025,7 @@ function StockOutLorryPage({
     const rowOf = (base: string, ref?: string) => (ref ? `${base}|${ref}` : base);
     pending.forEach((item) => {
       if (item.type === "panel") {
-        if (!planRowFilled(panelPlan, [`box|${item.model}`, `loose|${item.model}`], item.ref)) clear.push(rowOf(`panel|${item.model}`, item.ref));
+        if (!planRowFilled(panelPlanLorry, [`box|${item.model}`, `loose|${item.model}`], item.ref)) clear.push(rowOf(`panel|${item.model}`, item.ref));
       } else if (item.type === "unit") {
         if (!planRowFilled(unitPlan, [`${item.cat}|${item.model}`], item.ref)) clear.push(rowOf(`${item.cat}|${item.model}`, item.ref));
       } else if (!rowHasDetails(item.itemKey, item.ref, item.group)) {
@@ -14105,7 +14092,7 @@ function StockOutLorryPage({
           border: "1px solid #cbd5e1",
           borderRadius: "6px",
           fontSize: "13px",
-          color: nameBad(key) ? "#b91c1c" : "#000",
+          color: nameBad(key) ? "#1d4ed8" : "#000",
           fontWeight: 600,
           background: signoffLocked ? "#f1f5f9" : undefined,
           cursor: signoffLocked ? "default" : undefined,
@@ -14617,8 +14604,17 @@ function StockOutLorryPage({
         )
       : [
           ...panelGroups.map((group) => ({ row: `panel|${group.model}`, prepared: modelPrepared("panel", group.model) })),
+          // Inverters / batteries: one row per customer per model (its own names; a lorry saved
+          // before rows were per customer falls back to the model's).
           ...(["inverter", "battery"] as const).flatMap((cat) =>
-            unitGroupsOf(cat).map((group) => ({ row: `${cat}|${group.model}`, prepared: modelPrepared(cat, group.model) })),
+            unitGroupsOf(cat).flatMap((group) =>
+              txs
+                .filter((tx) => customerUnits(tx, cat, group.model) > 0)
+                .map((tx) => {
+                  const row = `${cat}|${group.model}|${tx.reference}`;
+                  return { row, fallback: `${cat}|${group.model}`, prepared: signoff[row] ?? modelPrepared(cat, group.model) };
+                }),
+            ),
           ),
         ]),
     ...mountTableRows().map(({ tx, mt }) => ({
@@ -14716,7 +14712,7 @@ function StockOutLorryPage({
             outline: "none",
             background: "transparent",
             fontSize: "13px",
-            color: nameBad(key) ? "#b91c1c" : "#000",
+            color: nameBad(key) ? "#1d4ed8" : "#000",
             fontWeight: 600,
           }}
         />
@@ -14752,7 +14748,7 @@ function StockOutLorryPage({
             outline: "none",
             background: "transparent",
             fontSize: "13px",
-            color: nameBad(key) ? "#b91c1c" : "#000",
+            color: nameBad(key) ? "#1d4ed8" : "#000",
             fontWeight: 600,
           }}
         />
@@ -15644,27 +15640,30 @@ function StockOutLorryPage({
               )}
               <tbody>
                 {shownGroups(panelGroups).map((lorryGroup, groupIndex) => {
-                  // A picked customer row: that customer's own Pcs / Box / Loose (typed here, and
-                  // added up into the lorry's). Else the lorry's: the customers' sum once any
-                  // customer has its own (then only editable per customer).
+                  // A picked customer row: Panel Pcs is that customer's own; Box / Loose Qty stay the
+                  // lorry's (view only, "Total for N customers"). They are typed only on the lorry
+                  // view (the card active, no customer row picked).
                   const view = pickedCustomer ? customerPanelView(pickedCustomer, lorryGroup.model) : null;
                   const group = view ? view.group : lorryGroup;
-                  const plan = view ? view.plan : panelPlanLorry;
-                  const keyOf = (field: "box" | "loose") =>
-                    view && pickedCustomer ? `${field}|${group.model}|${pickedCustomer.reference}` : `${field}|${group.model}`;
-                  const summed = !view && panelHasCustomerPlan(group.model);
-                  // The row's names: a picked customer's own ("panel|<model>|<job>"), else the
-                  // lorry's. On Preparing, a row with no Box / Loose typed shows only its own names
-                  // (no lorry-wide fallback), and clearing its quantities clears them.
-                  const nameRow = view && pickedCustomer ? `panel|${group.model}|${pickedCustomer.reference}` : `panel|${group.model}`;
-                  const rowFilled =
-                    stage !== "preparing" ||
-                    planRowFilled(panelPlan, [`box|${group.model}`, `loose|${group.model}`], view && pickedCustomer ? pickedCustomer.reference : undefined);
-                  const ownNamesOnly = stage === "preparing" && (Boolean(view) || !rowFilled);
+                  const keyOf = (field: "box" | "loose") => `${field}|${group.model}`;
+                  // The lorry's customers with this model (for the remark on a picked row).
+                  const customerCount = lorryGroup.customers.length;
+                  const totalNote = view ? (
+                    <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#555", whiteSpace: "nowrap" }}>
+                      Total for {customerCount} customer{customerCount === 1 ? "" : "s"}
+                    </span>
+                  ) : null;
+                  // The row's names are the lorry's ("panel|<model>"). On Preparing, a row with no
+                  // Box / Loose typed shows only its own names (no lorry-wide fallback), and
+                  // clearing its quantities clears them.
+                  const nameRow = `panel|${group.model}`;
+                  const rowFilled = stage !== "preparing" || planRowFilled(panelPlanLorry, [`box|${group.model}`, `loose|${group.model}`]);
+                  const ownNamesOnly = stage === "preparing" && !rowFilled;
                   const serials = siteCheck ? siteSerialsByModel("panel").get(group.model) ?? [] : [];
                   const serialCount = serials.reduce((sum, { scan }) => sum + (scan.qty || 1), 0);
-                  const editable = stage === "preparing" && pendingTxs.length > 0 && !summed;
-                  const load = panelPlanLoad(plan, group, loadSuggest);
+                  const editable = stage === "preparing" && pendingTxs.length > 0 && !view;
+                  // Box / Loose, Short and to-return are the lorry's (the whole model's).
+                  const load = panelPlanLoad(panelPlanLorry, lorryGroup, loadSuggest);
                   const qtyInput = (field: "box" | "loose", value: number) =>
                     editable ? (
                       <input
@@ -15680,12 +15679,7 @@ function StockOutLorryPage({
                           const next = e.target.value.replace(/[^0-9]/g, "");
                           setPanelPlan((prev) => ({ ...prev, [keyOf(field)]: next }));
                           if (next !== "") autoFillPrepared(nameRow);
-                          else
-                            pendingNameClear.current.push({
-                              type: "panel",
-                              model: group.model,
-                              ref: view && pickedCustomer ? pickedCustomer.reference : undefined,
-                            });
+                          else pendingNameClear.current.push({ type: "panel", model: group.model });
                         }}
                         style={{
                           width: "70px",
@@ -15700,18 +15694,22 @@ function StockOutLorryPage({
                         }}
                       />
                     ) : (
-                      value
+                      <>
+                        {/* Preparing, not typed yet: "—" (nothing is suggested) */}
+                        {panelPlanLorry[keyOf(field)] ?? (loadSuggest ? value : "—")}
+                        {totalNote}
+                      </>
                     );
                   return (
                     <Fragment key={group.model}>
                     <tr>
                       <td>
                         <strong>{group.model}</strong>
-                        {summed && stage === "preparing" && pendingTxs.length > 0 && sumHint}
-                        {load.short > 0 && (
+                        {/* Short / to return: the lorry's, shown on the lorry view only */}
+                        {!view && load.short > 0 && (
                           <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
                         )}
-                        {load.spare > 0 && (
+                        {!view && load.spare > 0 && (
                           <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b45309" }}>
                             {load.spare} to return after install
                           </span>
@@ -15751,7 +15749,7 @@ function StockOutLorryPage({
                                 outline: "none",
                                 background: "transparent",
                                 fontSize: "13px",
-                                color: nameBad(preparedKey) ? "#b91c1c" : "#000",
+                                color: nameBad(preparedKey) ? "#1d4ed8" : "#000",
                                 fontWeight: 600,
                               }}
                             />
@@ -15806,34 +15804,57 @@ function StockOutLorryPage({
                   siteCheck,
                 )}
                 <tbody>
-                  {shownGroups(unitGroupsOf(cat)).map((lorryGroup, groupIndex) => {
-                    // A picked customer row: that customer's own Pcs / Qty Loaded (added up into
-                    // the lorry's). Else the lorry's: the customers' sum once any has its own.
-                    const view = pickedCustomer ? customerUnitView(pickedCustomer, cat, lorryGroup.model) : null;
+                  {shownGroups(unitGroupsOf(cat)).flatMap((lorryGroup, groupIndex) => {
+                    // Preparing and Loading: one row per customer per model, each with its own Qty
+                    // Loaded and its own Prepared / Checked by (different people may prepare and
+                    // check each customer's unit). A picked customer row: only theirs. Site Check:
+                    // one row per model, with the serials scanned on site below it.
+                    const perCustomer = !siteCheck;
+                    const slots: (StockTransaction | null)[] = perCustomer
+                      ? txs.filter(
+                          (tx) =>
+                            customerUnits(tx, cat, lorryGroup.model) > 0 && (!pickedCustomer || tx.reference === pickedCustomer.reference),
+                        )
+                      : [pickedCustomer ?? null];
+                    return slots.map((rowTx, slotIndex) => {
+                    const view = rowTx ? customerUnitView(rowTx, cat, lorryGroup.model) : null;
                     const group = view ? view.group : lorryGroup;
                     const planKey = `${cat}|${group.model}`;
                     // The Qty Loaded key: the customer's own, else the lorry's.
-                    const qtyKey = view && pickedCustomer ? `${planKey}|${pickedCustomer.reference}` : planKey;
-                    const summed = !view && unitHasCustomerPlan(cat, group.model);
+                    const qtyKey = rowTx ? `${planKey}|${rowTx.reference}` : planKey;
+                    // A lorry saved before rows were per customer: its one model value counts for
+                    // the model's only customer.
+                    const legacyQty =
+                      rowTx && lorryGroup.customers.length === 1 && !unitHasCustomerPlan(cat, group.model) ? unitPlan[planKey] : undefined;
+                    const rowPlan: Record<string, string> =
+                      unitPlan[qtyKey] !== undefined ? { [planKey]: unitPlan[qtyKey] } : legacyQty !== undefined ? { [planKey]: legacyQty } : {};
+                    const summed = !rowTx && unitHasCustomerPlan(cat, group.model);
                     const rowEditable = editable && !summed;
                     const serials = siteCheck ? siteSerialsByModel(cat).get(group.model) ?? [] : [];
-                    const load = unitPlanLoad(view ? view.plan : unitPlanLorry, cat, group, loadSuggest);
-                    // The row's names: a picked customer's own ("<cat>|<model>|<job>"), else the
-                    // lorry's. On Preparing, a row with no Qty Loaded typed shows only its own names
-                    // (no lorry-wide fallback), and clearing its quantity clears them.
+                    const load = unitPlanLoad(rowTx ? rowPlan : unitPlanLorry, cat, group, loadSuggest);
+                    // The row's names: the customer's own ("<cat>|<model>|<job>"), else the lorry's.
+                    // On Preparing, a row with no Qty Loaded typed shows only its own names (no
+                    // lorry-wide fallback), and clearing its quantity clears them.
                     const nameRow = qtyKey;
                     const rowFilled =
-                      stage !== "preparing" || planRowFilled(unitPlan, [planKey], view && pickedCustomer ? pickedCustomer.reference : undefined);
-                    const ownNamesOnly = stage === "preparing" && (Boolean(view) || !rowFilled);
-                    // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
-                    // who was recorded for the lorry's inverters / batteries.
+                      stage !== "preparing" ||
+                      (rowTx ? (rowPlan[planKey] ?? "").trim() !== "" : planRowFilled(unitPlan, [planKey]));
+                    const ownNamesOnly = stage === "preparing" && !rowFilled;
+                    // Who prepared it: the row's own name; else (a lorry saved before rows were per
+                    // customer) the model's, then who was recorded for the lorry's units.
                     const preparedName =
                       signoff[nameRow] ?? (ownNamesOnly ? "" : signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "");
                     return (
-                      <Fragment key={group.model}>
+                      <Fragment key={`${group.model}|${rowTx?.reference ?? ""}`}>
                       <tr>
                         <td>
                           <strong>{group.model}</strong>
+                          {/* The customer this row is for (lorry view, one row per customer) */}
+                          {rowTx && !pickedCustomer && (
+                            <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#555" }}>
+                              {customerDisplayName(rowTx.schedule?.customerName ?? rowTx.party)}
+                            </span>
+                          )}
                           {summed && editable && sumHint}
                           {load.short > 0 && (
                             <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
@@ -15854,13 +15875,13 @@ function StockOutLorryPage({
                               inputMode="numeric"
                               aria-label={`Qty loaded for ${group.model}`}
                               // Not typed yet: empty (Preparing fills nothing in).
-                              value={unitPlan[qtyKey] ?? (loadSuggest ? String(load.loaded) : "")}
+                              value={unitPlan[qtyKey] ?? legacyQty ?? (loadSuggest ? String(load.loaded) : "")}
                               placeholder="—"
                               onChange={(e) => {
                                 const next = e.target.value.replace(/[^0-9]/g, "");
                                 setUnitPlan((prev) => ({ ...prev, [qtyKey]: next }));
                                 if (next !== "") autoFillPrepared(nameRow);
-                                else pendingNameClear.current.push({ type: "unit", cat, model: group.model, ref: view && pickedCustomer ? pickedCustomer.reference : undefined });
+                                else pendingNameClear.current.push({ type: "unit", cat, model: group.model, ref: rowTx?.reference });
                               }}
                               style={{
                                 width: "70px",
@@ -15902,21 +15923,24 @@ function StockOutLorryPage({
                                 outline: "none",
                                 background: "transparent",
                                 fontSize: "13px",
-                                color: nameBad(nameRow) ? "#b91c1c" : "#000",
+                                color: nameBad(nameRow) ? "#1d4ed8" : "#000",
                                 fontWeight: 600,
                               }}
                             />
                           )}
                         </td>
                         )}
-                        {earlierCheckedCells(nameRow, view ? planKey : undefined)}
+                        {earlierCheckedCells(nameRow, rowTx ? planKey : undefined)}
                         {/* Site Check: the progress here; each serial below has its own Site Checked by */}
-                        {siteCheck ? siteProgressCell(serials.length, group.total) : checkedCell(nameRow, `the ${group.model}`, view ? planKey : undefined, ownNamesOnly)}
+                        {siteCheck
+                          ? siteProgressCell(serials.length, group.total)
+                          : checkedCell(nameRow, `the ${group.model}`, rowTx ? planKey : undefined, ownNamesOnly)}
                         {siteCheck && <td />}
                       </tr>
-                      {siteCheck && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
+                      {siteCheck && slotIndex === slots.length - 1 && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
                       </Fragment>
                     );
+                    });
                   })}
                 </tbody>
               </table>
