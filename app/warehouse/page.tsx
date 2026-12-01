@@ -1152,18 +1152,23 @@ function extraStockOutRow(record: ExtraStockOutRecord, jobRows: StockTransaction
 const isSerialCategory = (cat: string) => cat === "panel" || cat === "inverter" || cat === "battery";
 
 // A taken photo, made smaller (longest side 1280 px, JPEG) so it saves quickly.
-function resizePhoto(file: File): Promise<string> {
+// maxSide / quality: larger for photos that must stay sharp (Loading uploads: 1920 px, 88%).
+function resizePhoto(file: File, maxSide = 1280, quality = 0.75): Promise<string> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
-      const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(img.width * scale);
       canvas.height = Math.round(img.height * scale);
-      canvas.getContext("2d")?.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      }
       URL.revokeObjectURL(url);
-      resolve(canvas.toDataURL("image/jpeg", 0.75));
+      resolve(canvas.toDataURL("image/jpeg", quality));
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
@@ -13119,6 +13124,9 @@ function StockOutLorryPage({
   // Item cards, as on the job page: Panel / Inverter / Battery = units and how many scanned;
   // Mounting Structure / Electrical Item = sets (customers) and the item count entered.
   const [itemPick, setItemPick] = useState<string>("all");
+  // Loading: the "Preparing" columns (Prepared / Packed by, Checked by) are hidden until shown.
+  const [showPrepCols, setShowPrepCols] = useState(false);
+  const hidePrepCols = stageProp === "verified" && !showPrepCols;
   // A tapped customer row: the cards show that customer's figures (tap it again for the lorry's).
   // With Panel / Inverter / Battery or Mounting Structure picked, its details show too.
   const [detailRef, setDetailRef] = useState<string | null>(null);
@@ -13397,6 +13405,82 @@ function StockOutLorryPage({
   const loadSuggest = !(stage === "preparing" && txs.some((tx) => tx.status !== "Verified"));
   const inverterGroups = useMemo(() => unitLoadGroups(txs, "inverter"), [txs]);
   const batteryGroups = useMemo(() => unitLoadGroups(txs, "battery"), [txs]);
+  // Per customer: Box / Loose ("box|<model>|<job>", "loose|<model>|<job>") and Qty Loaded
+  // ("<cat>|<model>|<job>"), typed on a picked customer row. Once any customer of a model has
+  // its own, the lorry's figure for that model is the sum of its customers (each one not typed
+  // yet counts as its suggestion, or 0 on Preparing before Submit).
+  const lorryRefs = useMemo(() => new Set(txs.map((tx) => tx.reference)), [txs]);
+  const isCustomerPlanKey = (key: string) => lorryRefs.has(key.slice(key.lastIndexOf("|") + 1));
+  const customerUnits = (tx: StockTransaction, cat: "panel" | "inverter" | "battery", model: string) =>
+    txLines(tx)
+      .filter(
+        (line) =>
+          (line.qty ?? 0) > 0 &&
+          (cat === "panel"
+            ? line.category === "panel" && panelGroupModel(line.model) === model
+            : line.serialised &&
+              line.category === cat &&
+              (line.model || (cat === "inverter" ? "Inverter" : "Battery")).trim() === model),
+      )
+      .reduce((sum, line) => sum + (line.qty ?? 0), 0);
+  // One customer's slice of a model: its own group (their Pcs) and plan (their typed values,
+  // under the lorry-style keys so panelPlanLoad / unitPlanLoad read them as usual).
+  const customerPanelView = (tx: StockTransaction, model: string) => ({
+    group: { model, total: customerUnits(tx, "panel", model), customers: [] } as PanelLoadGroup,
+    plan: Object.fromEntries(
+      (["box", "loose"] as const)
+        .filter((field) => panelPlan[`${field}|${model}|${tx.reference}`] !== undefined)
+        .map((field) => [`${field}|${model}`, panelPlan[`${field}|${model}|${tx.reference}`]]),
+    ) as Record<string, string>,
+  });
+  const customerUnitView = (tx: StockTransaction, cat: "inverter" | "battery", model: string) => ({
+    group: { model, total: customerUnits(tx, cat, model), customers: [] } as PanelLoadGroup,
+    plan: (unitPlan[`${cat}|${model}|${tx.reference}`] !== undefined
+      ? { [`${cat}|${model}`]: unitPlan[`${cat}|${model}|${tx.reference}`] }
+      : {}) as Record<string, string>,
+  });
+  const panelHasCustomerPlan = (model: string) =>
+    txs.some((tx) => panelPlan[`box|${model}|${tx.reference}`] !== undefined || panelPlan[`loose|${model}|${tx.reference}`] !== undefined);
+  const unitHasCustomerPlan = (cat: string, model: string) => txs.some((tx) => unitPlan[`${cat}|${model}|${tx.reference}`] !== undefined);
+  // The lorry's plans as every lorry figure reads them: a model with customer values = their sum.
+  const panelPlanLorry: Record<string, string> = { ...panelPlan };
+  panelGroups.forEach((group) => {
+    if (!panelHasCustomerPlan(group.model)) return;
+    let box = 0;
+    let loose = 0;
+    txs.forEach((tx) => {
+      const view = customerPanelView(tx, group.model);
+      if (view.group.total === 0 && Object.keys(view.plan).length === 0) return;
+      const load = panelPlanLoad(view.plan, view.group, loadSuggest);
+      box += load.box;
+      loose += load.loose;
+    });
+    panelPlanLorry[`box|${group.model}`] = String(box);
+    panelPlanLorry[`loose|${group.model}`] = String(loose);
+  });
+  const unitPlanLorry: Record<string, string> = { ...unitPlan };
+  (
+    [
+      ["inverter", inverterGroups],
+      ["battery", batteryGroups],
+    ] as const
+  ).forEach(([cat, groups]) =>
+    groups.forEach((group) => {
+      if (!unitHasCustomerPlan(cat, group.model)) return;
+      unitPlanLorry[`${cat}|${group.model}`] = String(
+        txs.reduce((sum, tx) => {
+          const view = customerUnitView(tx, cat, group.model);
+          if (view.group.total === 0 && Object.keys(view.plan).length === 0) return sum;
+          return sum + unitPlanLoad(view.plan, cat, view.group, loadSuggest).loaded;
+        }, 0),
+      );
+    }),
+  );
+  // The customer values typed so far, saved alongside the lorry's figures.
+  const customerPlanEntries = <K extends "panel_plan" | "unit_plan">(plan: Record<string, string>, kind: K) =>
+    Object.entries(plan)
+      .filter(([key, value]) => isCustomerPlanKey(key) && value.trim() !== "")
+      .map(([key, value]) => ({ kind, key, value: value.trim() }));
   // Inverter / battery Qty loaded: once one is changed, every model's is saved (as the panels').
   useEffect(() => {
     if (!panelPlanLoaded.current) return;
@@ -13408,13 +13492,13 @@ function StockOutLorryPage({
         ] as const
       ).flatMap(([cat, groups]) =>
         groups
-          .filter((group) => loadSuggest || (unitPlan[`${cat}|${group.model}`] ?? "").trim() !== "")
+          .filter((group) => loadSuggest || (unitPlanLorry[`${cat}|${group.model}`] ?? "").trim() !== "")
           .map((group) => ({
             kind: "unit_plan" as const,
             key: `${cat}|${group.model}`,
-            value: String(unitPlanLoad(unitPlan, cat, group, loadSuggest).loaded),
+            value: String(unitPlanLoad(unitPlanLorry, cat, group, loadSuggest).loaded),
           })),
-      );
+      ).concat(customerPlanEntries(unitPlan, "unit_plan"));
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -13448,13 +13532,15 @@ function StockOutLorryPage({
   useEffect(() => {
     if (!panelPlanLoaded.current) return;
     const timer = setTimeout(() => {
-      const entries = panelGroups.flatMap((group) => {
-        const load = panelPlanLoad(panelPlan, group, loadSuggest);
-        return [
-          { kind: "panel_plan" as const, key: `box|${group.model}`, value: String(load.box) },
-          { kind: "panel_plan" as const, key: `loose|${group.model}`, value: String(load.loose) },
-        ].filter(({ key }) => loadSuggest || (panelPlan[key] ?? "").trim() !== "");
-      });
+      const entries = panelGroups
+        .flatMap((group) => {
+          const load = panelPlanLoad(panelPlanLorry, group, loadSuggest);
+          return [
+            { kind: "panel_plan" as const, key: `box|${group.model}`, value: String(load.box) },
+            { kind: "panel_plan" as const, key: `loose|${group.model}`, value: String(load.loose) },
+          ].filter(({ key }) => loadSuggest || (panelPlanLorry[key] ?? "").trim() !== "");
+        })
+        .concat(customerPlanEntries(panelPlan, "panel_plan"));
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -13671,7 +13757,7 @@ function StockOutLorryPage({
                   <td>{item}</td>
                   <td className={styles.num}>{box || "—"}</td>
                   {/* Who packed this customer's group */}
-                  <td>{packedNameOf(packedKey, tx.reference, item) || "—"}</td>
+                  {!hidePrepCols && <td>{packedNameOf(packedKey, tx.reference, item) || "—"}</td>}
                   {earlierCheckedCells(customerRowKey(packedKey, tx.reference, item), packedKey)}
                   {/* This stage's Checked by for these items, one per customer row: typed here only
                       (not on the customer's own card) */}
@@ -14252,7 +14338,7 @@ function StockOutLorryPage({
   // Special Material tables.
   // Panels count as checked when every panel is scanned OR the lorry's panel boxes photo is taken.
   // Panels: no model short (boxes x 36 + loose covers what the invoices need).
-  const panelChecklistDone = panelGroups.length > 0 && panelGroups.every((group) => panelPlanLoad(panelPlan, group, loadSuggest).short === 0);
+  const panelChecklistDone = panelGroups.length > 0 && panelGroups.every((group) => panelPlanLoad(panelPlanLorry, group, loadSuggest).short === 0);
   // Who prepared the panels: recorded once, when the Panel table is first opened on Preparing
   // (for the lorry and on each customer with panels, as a full scan used to).
   const recordedPanelChecklist = useRef(false);
@@ -14267,6 +14353,19 @@ function StockOutLorryPage({
   // Inverters / batteries: the same checklist table as the panels (no scanning); checked when no
   // model is short.
   const unitGroupsOf = (cat: "inverter" | "battery") => (cat === "inverter" ? inverterGroups : batteryGroups);
+  // A picked customer row: the Panel / Inverter / Battery tables show only that customer's models,
+  // with that customer's own Pcs and quantities (see customerPanelView / customerUnitView).
+  const pickedName = pickedCustomer ? pickedCustomer.schedule?.customerName ?? pickedCustomer.party : "";
+  const shownGroups = (groups: PanelLoadGroup[]) =>
+    pickedCustomer
+      ? groups.filter((group) => customerUnits(pickedCustomer, itemPick === "panel" ? "panel" : itemPick === "battery" ? "battery" : "inverter", group.model) > 0)
+      : groups;
+  // The lorry row of a model whose customers have their own quantities: the sum, changed per customer.
+  const sumHint = (
+    <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#555" }}>
+      Sum of customers · tap a customer row to change
+    </span>
+  );
   // Site Check: each model row's serials scanned on site (scanner or photo), in scan order, by
   // the model of the invoice line the scan was saved to (else the first model). A picked
   // customer: only theirs.
@@ -14288,7 +14387,7 @@ function StockOutLorryPage({
     return out;
   };
   const unitChecklistDone = (cat: "inverter" | "battery") =>
-    unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlan, cat, group, loadSuggest).short === 0);
+    unitGroupsOf(cat).every((group) => unitPlanLoad(unitPlanLorry, cat, group, loadSuggest).short === 0);
   // Who prepared them: recorded once, when its table is first opened on Preparing (as the panels').
   const recordedUnitChecklist = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -14467,7 +14566,7 @@ function StockOutLorryPage({
   // Loading shows Preparing's Checked by; Site Check also Loading's Loading Checked by.
   const earlierCheckedCells = (row: string, fallbackRow?: string) => (
     <>
-      {stage === "verified" && preparingCheckedCell(row, fallbackRow)}
+      {stage === "verified" && !hidePrepCols && preparingCheckedCell(row, fallbackRow)}
       {siteCheck && loadingCheckedCell(row, fallbackRow)}
     </>
   );
@@ -14507,18 +14606,61 @@ function StockOutLorryPage({
       );
     }
     const shade = { background: "#e2e8f0" };
+    // Loading: a handle on the column border (after the item columns) hides / shows Preparing.
+    const prepHandle =
+      stageProp === "verified" ? (
+        <button
+          type="button"
+          aria-pressed={showPrepCols}
+          aria-label={showPrepCols ? "Hide Preparing columns" : "Show Preparing columns"}
+          title={showPrepCols ? "Hide Preparing columns" : "Show Preparing columns"}
+          onClick={() => setShowPrepCols((cur) => !cur)}
+          style={{
+            position: "absolute",
+            left: "-8px",
+            top: "50%",
+            transform: "translateY(-50%)",
+            width: "16px",
+            height: "28px",
+            padding: 0,
+            border: "1px solid #94a3b8",
+            borderRadius: "4px",
+            background: "#fff",
+            color: "#334155",
+            fontSize: "12px",
+            fontWeight: 700,
+            lineHeight: 1,
+            cursor: "pointer",
+            zIndex: 1,
+          }}
+        >
+          {showPrepCols ? "‹" : "›"}
+        </button>
+      ) : null;
     return (
       <thead>
         <tr>
           {cols.map((col) => itemTh(col, 2))}
-          <th scope="colgroup" colSpan={2} style={{ textAlign: "center" }}>Preparing</th>
-          <th scope="colgroup" style={{ textAlign: "center", ...shade }}>Loading</th>
+          {!hidePrepCols && (
+            <th scope="colgroup" colSpan={2} style={{ textAlign: "center", position: "relative" }}>
+              {prepHandle}
+              Preparing
+            </th>
+          )}
+          <th scope="colgroup" style={{ textAlign: "center", ...shade, position: "relative" }}>
+            {hidePrepCols && prepHandle}
+            Loading
+          </th>
           {siteCheck && <th scope="colgroup" style={{ textAlign: "center" }}>Site Check</th>}
           {removeCol && <th scope="col" rowSpan={2} aria-label="Remove" style={{ width: "40px" }} />}
         </tr>
         <tr>
-          <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
-          <th scope="col" style={tone}>Checked by{prepInfo}</th>
+          {!hidePrepCols && (
+            <>
+              <th scope="col" style={tone}>{preparedLabel}{prepInfo}</th>
+              <th scope="col" style={tone}>Checked by{prepInfo}</th>
+            </>
+          )}
           {siteCheck ? (
             <>
               <th scope="col" style={{ ...tone, ...shade }}>Loading Checked by{prepInfo}</th>
@@ -14842,13 +14984,15 @@ function StockOutLorryPage({
                 ) : (
                   <div>
                     {!photosLocked && (
+                      <div style={{ display: "flex", gap: "8px" }}>
                       <button
                         type="button"
                         disabled={loadingPhotoBusy}
                         onClick={() => setLoadingCamOpen(true)}
                         aria-label={`Add a photo of the ${loadingPhotoLabel.toLowerCase()} on the lorry`}
                         style={{
-                          width: "100%",
+                          flex: 1,
+                          minWidth: 0,
                           height: "48px",
                           border: "1.5px dashed #94a3b8",
                           borderRadius: "8px",
@@ -14873,6 +15017,55 @@ function StockOutLorryPage({
                           </>
                         )}
                       </button>
+                      {/* Loading only: also pick photos from the phone / computer (Site Check keeps
+                          the camera, as it reads the serial codes from the live picture). */}
+                      {!siteCheck && (
+                        <label
+                          aria-label={`Upload photos of the ${loadingPhotoLabel.toLowerCase()} on the lorry`}
+                          aria-disabled={loadingPhotoBusy}
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            height: "48px",
+                            border: "1.5px dashed #94a3b8",
+                            borderRadius: "8px",
+                            background: "#f8fafc",
+                            color: "#000",
+                            fontSize: "13px",
+                            fontWeight: 600,
+                            cursor: loadingPhotoBusy ? "default" : "pointer",
+                            opacity: loadingPhotoBusy ? 0.6 : 1,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: "8px",
+                            marginTop: "6px",
+                            boxSizing: "border-box",
+                          }}
+                        >
+                          <span style={{ fontSize: "18px" }}>🖼️</span>Upload photo
+                          <input
+                            type="file"
+                            accept="image/*"
+                            multiple
+                            disabled={loadingPhotoBusy}
+                            style={{ display: "none" }}
+                            onChange={async (e) => {
+                              const files = Array.from(e.target.files ?? []);
+                              e.target.value = "";
+                              const item = itemPick;
+                              for (const file of files) {
+                                try {
+                                  await saveLoadingPhoto(item, await resizePhoto(file, 1920, 0.88));
+                                } catch {
+                                  setLoadingPhotoError(`Could not read ${file.name}. Try another photo.`);
+                                }
+                              }
+                            }}
+                          />
+                        </label>
+                      )}
+                      </div>
                     )}
                     {shots.length > 0 && (
                     <div style={{ display: "flex", flexWrap: "nowrap", gap: "8px", marginTop: "8px", overflowX: "auto", paddingBottom: "4px" }}>
@@ -15214,7 +15407,7 @@ function StockOutLorryPage({
       {/* Panel: one row per panel model, with the boxes (36 pcs each) and loose panels loaded */}
       {itemPick === "panel" && panelGroups.length > 0 && (
         <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-          <h2 className={styles.inspectCardTitle}>Panels for this lorry</h2>
+          <h2 className={styles.inspectCardTitle}>Panels for {pickedName ? customerDisplayName(pickedName) : "this lorry"}</h2>
           <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
             One box holds {PANEL_BOX_SIZE} panels. Type the Box Qty and Loose Qty loaded for each model.
           </p>
@@ -15234,11 +15427,20 @@ function StockOutLorryPage({
                 siteCheck,
               )}
               <tbody>
-                {panelGroups.map((group, groupIndex) => {
+                {shownGroups(panelGroups).map((lorryGroup, groupIndex) => {
+                  // A picked customer row: that customer's own Pcs / Box / Loose (typed here, and
+                  // added up into the lorry's). Else the lorry's: the customers' sum once any
+                  // customer has its own (then only editable per customer).
+                  const view = pickedCustomer ? customerPanelView(pickedCustomer, lorryGroup.model) : null;
+                  const group = view ? view.group : lorryGroup;
+                  const plan = view ? view.plan : panelPlanLorry;
+                  const keyOf = (field: "box" | "loose") =>
+                    view && pickedCustomer ? `${field}|${group.model}|${pickedCustomer.reference}` : `${field}|${group.model}`;
+                  const summed = !view && panelHasCustomerPlan(group.model);
                   const serials = siteCheck ? siteSerialsByModel("panel").get(group.model) ?? [] : [];
                   const serialCount = serials.reduce((sum, { scan }) => sum + (scan.qty || 1), 0);
-                  const editable = stage === "preparing" && pendingTxs.length > 0;
-                  const load = panelPlanLoad(panelPlan, group, loadSuggest);
+                  const editable = stage === "preparing" && pendingTxs.length > 0 && !summed;
+                  const load = panelPlanLoad(plan, group, loadSuggest);
                   const qtyInput = (field: "box" | "loose", value: number) =>
                     editable ? (
                       <input
@@ -15248,11 +15450,11 @@ function StockOutLorryPage({
                         inputMode="numeric"
                         aria-label={`${field === "box" ? "Box" : "Loose"} qty for ${group.model}`}
                         // Not typed yet: empty (Preparing fills nothing in).
-                        value={panelPlan[`${field}|${group.model}`] ?? (loadSuggest ? String(value) : "")}
+                        value={panelPlan[keyOf(field)] ?? (loadSuggest ? String(value) : "")}
                         placeholder="—"
                         onChange={(e) => {
                           const next = e.target.value.replace(/[^0-9]/g, "");
-                          setPanelPlan((prev) => ({ ...prev, [`${field}|${group.model}`]: next }));
+                          setPanelPlan((prev) => ({ ...prev, [keyOf(field)]: next }));
                         }}
                         style={{
                           width: "70px",
@@ -15274,6 +15476,7 @@ function StockOutLorryPage({
                     <tr>
                       <td>
                         <strong>{group.model}</strong>
+                        {summed && stage === "preparing" && pendingTxs.length > 0 && sumHint}
                         {load.short > 0 && (
                           <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
                         )}
@@ -15288,7 +15491,7 @@ function StockOutLorryPage({
                       <td className={styles.num} style={{ verticalAlign: "middle" }}>{qtyInput("loose", load.loose)}</td>
                       {/* Who prepared this panel model (saved for the lorry as "panel|<model>");
                           starts with who was recorded for the lorry's panels */}
-                      {(() => {
+                      {!hidePrepCols && (() => {
                         const preparedKey = `panel|${group.model}`;
                         const preparedName = signoff[preparedKey] ?? signoff.panel ?? lorryPackedBy.panel ?? "";
                         return (
@@ -15347,7 +15550,7 @@ function StockOutLorryPage({
         const editable = stage === "preparing" && pendingTxs.length > 0;
         return (
           <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-            <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for this lorry</h2>
+            <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for {pickedName ? customerDisplayName(pickedName) : "this lorry"}</h2>
             {editable && (
               <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
                 Count each {label.toLowerCase()} model loaded and type it in Qty Loaded.
@@ -15368,10 +15571,18 @@ function StockOutLorryPage({
                   siteCheck,
                 )}
                 <tbody>
-                  {unitGroupsOf(cat).map((group, groupIndex) => {
+                  {shownGroups(unitGroupsOf(cat)).map((lorryGroup, groupIndex) => {
+                    // A picked customer row: that customer's own Pcs / Qty Loaded (added up into
+                    // the lorry's). Else the lorry's: the customers' sum once any has its own.
+                    const view = pickedCustomer ? customerUnitView(pickedCustomer, cat, lorryGroup.model) : null;
+                    const group = view ? view.group : lorryGroup;
                     const planKey = `${cat}|${group.model}`;
+                    // The Qty Loaded key: the customer's own, else the lorry's.
+                    const qtyKey = view && pickedCustomer ? `${planKey}|${pickedCustomer.reference}` : planKey;
+                    const summed = !view && unitHasCustomerPlan(cat, group.model);
+                    const rowEditable = editable && !summed;
                     const serials = siteCheck ? siteSerialsByModel(cat).get(group.model) ?? [] : [];
-                    const load = unitPlanLoad(unitPlan, cat, group, loadSuggest);
+                    const load = unitPlanLoad(view ? view.plan : unitPlanLorry, cat, group, loadSuggest);
                     // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
                     // who was recorded for the lorry's inverters / batteries.
                     const preparedName = signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
@@ -15380,6 +15591,7 @@ function StockOutLorryPage({
                       <tr>
                         <td>
                           <strong>{group.model}</strong>
+                          {summed && editable && sumHint}
                           {load.short > 0 && (
                             <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
                           )}
@@ -15391,7 +15603,7 @@ function StockOutLorryPage({
                         </td>
                         <td className={styles.num} style={{ verticalAlign: "middle", background: "#f1f5f9", fontWeight: 600 }}>{group.total}</td>
                         <td className={styles.num} style={{ verticalAlign: "middle" }}>
-                          {editable ? (
+                          {rowEditable ? (
                             <input
                               type="number"
                               min={0}
@@ -15399,11 +15611,11 @@ function StockOutLorryPage({
                               inputMode="numeric"
                               aria-label={`Qty loaded for ${group.model}`}
                               // Not typed yet: empty (Preparing fills nothing in).
-                              value={unitPlan[planKey] ?? (loadSuggest ? String(load.loaded) : "")}
+                              value={unitPlan[qtyKey] ?? (loadSuggest ? String(load.loaded) : "")}
                               placeholder="—"
                               onChange={(e) => {
                                 const next = e.target.value.replace(/[^0-9]/g, "");
-                                setUnitPlan((prev) => ({ ...prev, [planKey]: next }));
+                                setUnitPlan((prev) => ({ ...prev, [qtyKey]: next }));
                               }}
                               style={{
                                 width: "70px",
@@ -15421,6 +15633,7 @@ function StockOutLorryPage({
                             load.loaded
                           )}
                         </td>
+                        {!hidePrepCols && (
                         <td style={{ verticalAlign: "middle" }}>
                           {prepNamesTextOnly ? (
                             <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
@@ -15450,6 +15663,7 @@ function StockOutLorryPage({
                             />
                           )}
                         </td>
+                        )}
                         {earlierCheckedCells(planKey)}
                         {/* Site Check: the progress here; each serial below has its own Site Checked by */}
                         {siteCheck ? siteProgressCell(serials.length, group.total) : checkedCell(planKey, `the ${group.model}`)}
@@ -15699,7 +15913,7 @@ function StockOutLorryPage({
                               <td>{mt.label}</td>
                               <td className={styles.num}>{box || "—"}</td>
                               {/* Who packed this item for this customer */}
-                              <td>{packedNameOf(mt.material, tx.reference) || "—"}</td>
+                              {!hidePrepCols && <td>{packedNameOf(mt.material, tx.reference) || "—"}</td>}
                               {earlierCheckedCells(customerRowKey(mt.material, tx.reference), mt.material)}
                               {/* This stage's Checked by for this item: typed here, until Submit (Site
                                   Check: one per customer row) */}

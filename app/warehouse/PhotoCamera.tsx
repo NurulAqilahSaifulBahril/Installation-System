@@ -5,8 +5,7 @@ import styles from "./warehouse.module.css";
 
 // A camera inside the page, shown in place (inside the photo box, not a pop-up), for photos that
 // must be taken on the spot (not picked from the phone's gallery): the live picture, a button to
-// switch between the back and front camera, and a shutter. The photo comes back as a JPEG data: URL (longest side 1280 px), the same size the
-// app uses for other photos.
+// switch between the back and front camera, and a shutter. The photo comes back as a JPEG data: URL (longest side up to 1920 px).
 
 type Facing = "environment" | "user";
 
@@ -35,10 +34,9 @@ export function PhotoCamera({
   onCapture: (dataUrl: string) => void;
   onClose: () => void;
   // The photo at the camera's full resolution (before it is made smaller to save), e.g. to read
-  // the serial barcodes on it. With it the camera also asks for a sharper picture.
+  // the serial barcodes on it.
   onFrame?: (frame: HTMLCanvasElement) => void;
 }) {
-  const highRes = Boolean(onFrame);
   const videoRef = useRef<HTMLVideoElement>(null);
   const [facing, setFacing] = useState<Facing>("environment");
   const [error, setError] = useState<string | null>(null);
@@ -54,10 +52,9 @@ export function PhotoCamera({
       try {
         if (!navigator.mediaDevices?.getUserMedia) throw new DOMException("No camera support", "NotFoundError");
         try {
+          // Always ask for Full HD: with no size asked for, most phones give only 640 x 480 (blurry).
           stream = await navigator.mediaDevices.getUserMedia({
-            video: highRes
-              ? { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-              : { facingMode: { ideal: facing } },
+            video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
             audio: false,
           });
         } catch (err) {
@@ -84,7 +81,7 @@ export function PhotoCamera({
       cancelled = true;
       stream?.getTracks().forEach((track) => track.stop());
     };
-  }, [facing, highRes]);
+  }, [facing]);
 
   function shoot() {
     const video = videoRef.current;
@@ -96,12 +93,17 @@ export function PhotoCamera({
       full.getContext("2d")?.drawImage(video, 0, 0);
       onFrame(full);
     }
-    const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    // Saved at up to 1920 px on the longest side, JPEG 88% (well under the 3 MB save limit).
+    const scale = Math.min(1, 1920 / Math.max(video.videoWidth, video.videoHeight));
     const canvas = document.createElement("canvas");
     canvas.width = Math.round(video.videoWidth * scale);
     canvas.height = Math.round(video.videoHeight * scale);
-    canvas.getContext("2d")?.drawImage(video, 0, 0, canvas.width, canvas.height);
-    onCapture(canvas.toDataURL("image/jpeg", 0.75));
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    }
+    onCapture(canvas.toDataURL("image/jpeg", 0.88));
   }
 
   return (
