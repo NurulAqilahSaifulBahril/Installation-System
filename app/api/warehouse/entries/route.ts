@@ -3,7 +3,7 @@ import { z } from "zod";
 import { AuthError } from "@/lib/auth";
 import { requireUser } from "@/lib/warehouse-auth";
 import { queryProxy } from "@/lib/proxy-db";
-import { activeWarehouseUserNames, siteCheckerKeys, userNameKey } from "@/lib/warehouse-users";
+import { activeWarehouseUserNames, activeWarehouseUsersBrief, siteCheckerKeys, userNameKey } from "@/lib/warehouse-users";
 
 export const dynamic = "force-dynamic";
 
@@ -171,7 +171,9 @@ export async function PUT(request: Request) {
       const before = new Map(saved.map((row) => [row.entry_key, userNameKey(row.value)]));
       const changed = signoffs.filter((entry) => before.get(entry.key) !== userNameKey(entry.value));
       if (changed.length > 0) {
-        const registered = new Set((await activeWarehouseUserNames()).map(userNameKey));
+        // An account's name or its username (the boxes now hold usernames).
+        const [names, people] = await Promise.all([activeWarehouseUserNames(), activeWarehouseUsersBrief()]);
+        const registered = new Set([...names, ...people.map((person) => person.username).filter(Boolean)].map(userNameKey));
         const unknown = Array.from(new Set(changed.filter((entry) => !registered.has(userNameKey(entry.value))).map((entry) => entry.value)));
         if (unknown.length > 0) {
           return NextResponse.json(

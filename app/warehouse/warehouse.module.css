@@ -1290,11 +1290,20 @@ button.typeCard {
   width: 100%;
   max-width: 560px;
   margin: 24px auto 0;
-  padding: 20px 24px 24px;
-  border: 1px solid #e5e5ea;
-  border-radius: 16px;
-  background: #ffffff;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+  /* No card outline: the fields sit straight on the page */
+  padding: 0;
+}
+
+/* Sign-in page: the Sign in button in the Home page's gold (#bf9000, as the tab bar and the
+   selected Home card), with white text */
+.inlineForm .primary {
+  background: #bf9000;
+  color: #fff;
+  font-weight: 600;
+}
+
+.inlineForm .primary:hover {
+  background: #a67d00;
 }
 
 

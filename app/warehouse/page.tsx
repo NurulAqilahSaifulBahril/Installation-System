@@ -11,7 +11,7 @@ import { DeliveryOrderDialog } from "./DeliveryOrder";
 import { LorryTimeline, type TimelineRun } from "./LorryTimeline";
 import { watchDeliveryRuns } from "./delivery-feed";
 import { PhotoCamera } from "./PhotoCamera";
-import { TrainingVideo, trainingHidden } from "./TrainingVideo";
+import { TrainingVideo } from "./TrainingVideo";
 
 // The Loading page's lorry timeline (LorryTimeline) is hidden for now.
 const SHOW_LORRY_TIMELINE = false;
@@ -62,6 +62,19 @@ const MARK_SRC = "/eternalgy-mark.png";
 
 type View = "mobile" | "desktop";
 
+// The browser's install prompt (Chrome / Edge / Android). It can fire before the sign-in page
+// mounts, so it is caught here as soon as this script loads and kept until "Install app".
+type InstallPromptEvent = Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> };
+let deferredInstallPrompt: InstallPromptEvent | null = null;
+const INSTALL_PROMPT_EVENT = "warehouse-install-ready";
+if (typeof window !== "undefined") {
+  window.addEventListener("beforeinstallprompt", (event) => {
+    event.preventDefault();
+    deferredInstallPrompt = event as InstallPromptEvent;
+    window.dispatchEvent(new Event(INSTALL_PROMPT_EVENT));
+  });
+}
+
 export default function WarehousePage() {
   // Installable app (PWA): register the Inventory Management service worker, limited to
   // /warehouse. It keeps no data; it only shows an offline page when there is no connection.
@@ -73,8 +86,7 @@ export default function WarehousePage() {
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [signedInPhone, setSignedInPhone] = useState<string | null>(null);
-  // "How to use" video, reopened from the How to use button once signed in (it is offered on
-  // the sign-in page).
+  // "How to use" video, opened from the How to use button once signed in (not on the sign-in page).
   const [howtoOpen, setHowtoOpen] = useState(false);
   // The username of the Inventory Management user this phone number belongs to (for "Hi …!").
   const [signedInUsername, setSignedInUsername] = useState("");
@@ -252,11 +264,45 @@ function SignIn({
   onCode: (value: string) => void;
   onSubmit: (event: FormEvent) => void;
 }) {
-  // "How to use" video, offered when the sign-in page opens, and from the link under the form.
-  const [howtoOpen, setHowtoOpen] = useState(false);
+  // The "How to use" video is not on the sign-in page: it opens from the How to use button once
+  // signed in.
+  // "Install app": adds Inventory Management to the home screen. Chrome / Edge / Android show
+  // their own install prompt; iPhone (and browsers without one) get the steps to do it by hand.
+  // Hidden when the page is already open as the installed app.
+  const [installable, setInstallable] = useState(false);
+  const [installHint, setInstallHint] = useState<string | null>(null);
   useEffect(() => {
-    if (!trainingHidden("device")) setHowtoOpen(true);
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true;
+    setInstallable(!standalone);
+    const onPrompt = () => setInstallable(true);
+    const onInstalled = () => {
+      setInstallable(false);
+      setInstallHint(null);
+    };
+    window.addEventListener(INSTALL_PROMPT_EVENT, onPrompt);
+    window.addEventListener("appinstalled", onInstalled);
+    return () => {
+      window.removeEventListener(INSTALL_PROMPT_EVENT, onPrompt);
+      window.removeEventListener("appinstalled", onInstalled);
+    };
   }, []);
+  async function installApp() {
+    const prompt = deferredInstallPrompt;
+    if (prompt) {
+      deferredInstallPrompt = null;
+      await prompt.prompt();
+      const choice = await prompt.userChoice.catch(() => null);
+      if (choice?.outcome === "accepted") setInstallable(false);
+      return;
+    }
+    setInstallHint(
+      /iphone|ipad|ipod/i.test(navigator.userAgent)
+        ? "In Safari, tap Share, then Add to Home Screen."
+        : "Open the browser menu (⋮), then Install app or Add to Home screen.",
+    );
+  }
   const fields = (
     <>
       <label className={styles.field}>
@@ -302,10 +348,29 @@ function SignIn({
       <form className={`${styles.form} ${styles.inlineForm}`} onSubmit={onSubmit} aria-label="Sign in">
         {fields}
       </form>
-      <button type="button" className={styles.howtoLink} onClick={() => setHowtoOpen(true)}>
-        ▶ How to use Inventory Management
-      </button>
-      {howtoOpen && <TrainingVideo who="device" onClose={() => setHowtoOpen(false)} />}
+      {installable && (
+        <>
+          <button
+            type="button"
+            className={styles.howtoLink}
+            onClick={() => void installApp()}
+            style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", textDecoration: "none", margin: "28px auto 0" }}
+          >
+            {/* Download icon: an arrow down into a tray */}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 4v11" />
+              <path d="M7 10l5 5 5-5" />
+              <path d="M5 19h14" />
+            </svg>
+            Install App to Home Screen
+          </button>
+          {installHint && (
+            <p className={styles.note} style={{ textAlign: "center", margin: "6px 0 0" }}>
+              {installHint}
+            </p>
+          )}
+        </>
+      )}
     </section>
   );
 }
@@ -13259,20 +13324,40 @@ function StockOutLorryPage({
   const [nameDraft, setNameDraft] = useState<Record<string, string>>({});
   // The names as saved (kept when saving again even if no longer a registered account).
   const savedSignoffs = useRef<Record<string, string>>({});
+  // Prepared / Packed / Checked by are kept and shown as the account's USERNAME. A full name
+  // (typed, or saved before) is matched to its account and turned into the username.
+  const accountOf = (value: string) => {
+    const key = personKey(value);
+    if (!key) return undefined;
+    return accounts.find((person) => personKey(person.name) === key || (person.username && personKey(person.username) === key));
+  };
+  // A saved name (or several, "A, B") as usernames, for showing.
+  const asUsername = (value: string) =>
+    value
+      .split(", ")
+      .map((part) => {
+        const person = accountOf(part);
+        return person ? person.username || person.name : part;
+      })
+      .join(", ");
+  // A registered account matching the name or username: its username, else undefined.
   const registeredName = (value: string) => {
+    const person = accountOf(value);
+    if (person) return person.username || person.name;
     const key = personKey(value);
     return registeredNames?.find((name) => personKey(name) === key);
   };
-  // A Driver / Site Supervisor matching the name (or username): their name, else undefined.
+  // A Driver / Site Supervisor matching the name (or username): their username, else undefined.
   const siteCheckerName = (value: string) => {
     const key = personKey(value);
-    return siteCheckers?.find((person) => personKey(person.name) === key || (person.username && personKey(person.username) === key))?.name;
+    const person = siteCheckers?.find((p) => personKey(p.name) === key || (p.username && personKey(p.username) === key));
+    return person ? person.username || person.name : undefined;
   };
   const isSiteKey = (key: string) => /^site_checked(:|$)/.test(key);
   // A name box's value / typing / leaving: a registered name (or an empty box) is kept for the
   // lorry; anything else stays a red draft until it matches or the box is left.
   const nameInput = (key: string, shown: string, locked = false) => ({
-    value: nameDraft[key] ?? shown,
+    value: nameDraft[key] ?? asUsername(shown),
     // Site Checked by: only a Driver or Site Supervisor; the other boxes: any registered account.
     list: locked ? undefined : isSiteKey(key) ? "site-checker-names" : "registered-account-names",
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -13756,8 +13841,14 @@ function StockOutLorryPage({
                   )}
                   <td>{item}</td>
                   <td className={styles.num}>{box || "—"}</td>
-                  {/* Who packed this customer's group */}
-                  {!hidePrepCols && <td>{packedNameOf(packedKey, tx.reference, item) || "—"}</td>}
+                  {/* Who packed this customer's group (a name box until Submit) */}
+                  {!hidePrepCols &&
+                    nameBoxCell(
+                      customerRowKey(packedKey, tx.reference, item),
+                      packedNameOf(packedKey, tx.reference, item),
+                      "Packed by",
+                      `${item} for ${tx.schedule?.customerName ?? tx.party}`,
+                    )}
                   {earlierCheckedCells(customerRowKey(packedKey, tx.reference, item), packedKey)}
                   {/* This stage's Checked by for these items, one per customer row: typed here only
                       (not on the customer's own card) */}
@@ -13797,6 +13888,14 @@ function StockOutLorryPage({
     onRecordMaterial(lorryKey, material);
   };
   const dirtyJobKinds = useRef<Set<string>>(new Set());
+  // Rows whose quantity was just cleared: their names are cleared once nothing is left on them.
+  const pendingNameClear = useRef<
+    (
+      | { type: "panel"; model: string; ref?: string }
+      | { type: "unit"; cat: "inverter" | "battery"; model: string; ref?: string }
+      | { type: "job"; itemKey: string; ref: string; group?: string }
+    )[]
+  >([]);
   const setJobVal = (ref: string, kind: string, key: string, value: string) => {
     dirtyJobKinds.current.add(`${ref}|${kind}`);
     setEntriesByJob((prev) => {
@@ -13805,6 +13904,35 @@ function StockOutLorryPage({
       return { ...prev, [ref]: list };
     });
     if (value.trim() !== "") recordFor(kind, key);
+    // The customer row this quantity belongs to (its Packed by / Checked by follow it).
+    const tabOfPart = (part: string) =>
+      mountTabs.find((mt) =>
+        MOUNTING_SYSTEMS.some((system) =>
+          system.groups.some((group) => mt.groups.includes(group.label) && group.parts.some((p) => p.name === part)),
+        ),
+      )?.material;
+    const elecRowOf = (label: string) => ({
+      itemKey: COMMERCIAL_GROUPS.some((group) => group.label === label) ? "commercial" : "electrical",
+      group: label as string | undefined,
+    });
+    let row: { itemKey: string; group?: string } | null = null;
+    if (kind === "mounting_box") {
+      const material = mountTabs.find((mt) => mountBoxKeyOf(mt.material) === key)?.material;
+      if (material) row = { itemKey: material };
+    } else if (kind === "mounting_part") {
+      const material = tabOfPart(key);
+      if (material) row = { itemKey: material };
+    } else if (kind === "electrical_box") {
+      row = elecRowOf(key);
+    } else if (kind === "electrical_part") {
+      const group = [...ELECTRICAL_GROUPS, ...COMMERCIAL_GROUPS].find((g) => g.parts.includes(key));
+      if (group) row = elecRowOf(group.label);
+    }
+    if (!row || !lorryRefs.has(ref)) return;
+    // Typed: fill its Packed by with who typed it. Cleared: once nothing is left on the row, its
+    // names are cleared too (checked after the quantities have updated).
+    if (value.trim() !== "") autoFillPrepared(customerRowKey(row.itemKey, ref, row.group));
+    else pendingNameClear.current.push({ type: "job", itemKey: row.itemKey, ref, group: row.group });
   };
   // Saves an edited customer's quantities (after a short pause), one kind at a time.
   useEffect(() => {
@@ -13876,9 +14004,59 @@ function StockOutLorryPage({
   const loadingLocked = stage === "verified" && txs.length > 0 && txs.every((tx) => loadedRefs.has(tx.reference));
   // The sign-off names can no longer be changed.
   const signoffLocked = preparingLocked || loadingLocked;
-  // Preparing's names (Prepared / Packed / Checked by) show as text on Loading: nobody edits them
-  // there; only Loading's own Loading Checked by is typed.
-  const prepNamesTextOnly = stage === "verified";
+  // Every name (Prepared / Packed / Checked by) can be changed until this page's Submit. Site
+  // Check keeps the earlier stages' names as text: its users (drivers) save Site Checked by only.
+  const prepNamesTextOnly = siteCheck || signoffLocked;
+  // The signed-in person's username (what the name boxes hold).
+  const myName = registeredName(signedInName) ?? signedInName.trim();
+  // A quantity typed on a row: its Prepared / Packed by is filled with whoever typed it, when the
+  // row has no name of its own yet (Checked by is left for the checker, a different person).
+  const autoFillPrepared = (key: string) => {
+    if (signoffLocked || siteCheck || !myName) return;
+    if ((signoff[key] ?? "").trim() !== "") return;
+    signoffEdited.current = true;
+    setSignoff((prev) => ((prev[key] ?? "").trim() !== "" ? prev : { ...prev, [key]: myName }));
+  };
+  // Is anything typed on a Panel / Inverter / Battery row? bases: its plan keys ("box|<model>",
+  // "loose|<model>" / "<cat>|<model>"). ref: a picked customer's own row; else the lorry's
+  // (its own value, or any customer's).
+  const planRowFilled = (plan: Record<string, string>, bases: string[], ref?: string) =>
+    Object.entries(plan).some(
+      ([key, value]) =>
+        value.trim() !== "" &&
+        bases.some((base) => (ref ? key === `${base}|${ref}` : key === base || (key.startsWith(`${base}|`) && isCustomerPlanKey(key)))),
+    );
+  // A quantity cleared: once its row has no quantity left, the row's Prepared / Packed by and
+  // Checked by are cleared too (before Submit). Checked after the quantities have updated.
+  useEffect(() => {
+    const pending = pendingNameClear.current;
+    if (pending.length === 0) return;
+    pendingNameClear.current = [];
+    if (signoffLocked || siteCheck) return;
+    const clear: string[] = [];
+    // A picked customer's own row ("<base>|<job>"), else the lorry's.
+    const rowOf = (base: string, ref?: string) => (ref ? `${base}|${ref}` : base);
+    pending.forEach((item) => {
+      if (item.type === "panel") {
+        if (!planRowFilled(panelPlan, [`box|${item.model}`, `loose|${item.model}`], item.ref)) clear.push(rowOf(`panel|${item.model}`, item.ref));
+      } else if (item.type === "unit") {
+        if (!planRowFilled(unitPlan, [`${item.cat}|${item.model}`], item.ref)) clear.push(rowOf(`${item.cat}|${item.model}`, item.ref));
+      } else if (!rowHasDetails(item.itemKey, item.ref, item.group)) {
+        clear.push(customerRowKey(item.itemKey, item.ref, item.group));
+      }
+    });
+    if (clear.length === 0) return;
+    signoffEdited.current = true;
+    setSignoff((prev) => {
+      const next = { ...prev };
+      clear.forEach((rowKey) => {
+        next[rowKey] = "";
+        next[`${checkKey}:${rowKey}`] = "";
+      });
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entriesByJob, panelPlan, unitPlan]);
   // Stock Out › Loading: the tables follow Preparing, and every quantity is shown as text (no box).
   const qtyTextOnly = stage === "verified";
   // Stock Out › Loading: Preparing's Packed / Prepared by names are shown as text only; Loading's
@@ -13897,7 +14075,7 @@ function StockOutLorryPage({
           fontWeight: 700,
         }}
       >
-        {label}{label === checkedLabel ? checkedInfo : prepInfo}:<span style={{ color: "#000", fontWeight: 600 }}>{(signoff[key] ?? recorded) || "—"}</span>
+        {label}{label === checkedLabel ? checkedInfo : prepInfo}:<span style={{ color: "#000", fontWeight: 600 }}>{asUsername(signoff[key] ?? recorded) || "—"}</span>
       </div>
     ) : (
     <label
@@ -14466,7 +14644,7 @@ function StockOutLorryPage({
       checkerRows
         .filter((entry) => {
           const checker = checkerOf(entry);
-          return entry.prepared.trim() !== "" && checker.trim() !== "" && personKey(checker) === personKey(entry.prepared);
+          return entry.prepared.trim() !== "" && checker.trim() !== "" && personKey(asUsername(checker)) === personKey(asUsername(entry.prepared));
         })
         .map(({ prepared }) => prepared.trim()),
     ),
@@ -14513,14 +14691,15 @@ function StockOutLorryPage({
   // fallbackRow: the item's lorry-wide name, shown on a customer row until it has its own.
   const checkedName = (row: string, fallbackRow?: string) =>
     signoff[`${checkKey}:${row}`] ?? (fallbackRow ? signoff[`${checkKey}:${fallbackRow}`] : undefined) ?? checkedFallback;
-  const checkedCell = (row: string, what: string, fallbackRow?: string) => {
+  // noFallback: only the row's own name (an empty row, or a picked customer's own row).
+  const checkedCell = (row: string, what: string, fallbackRow?: string, noFallback = false) => {
     const key = `${checkKey}:${row}`;
     return (
       // Loading: Loading Checked by is one shade darker (as the Pcs column).
       <td style={{ verticalAlign: "middle", ...(stageProp === "verified" ? { background: "#f1f5f9" } : {}) }}>
         <input
           type="text"
-          {...nameInput(key, checkedName(row, fallbackRow), signoffLocked)}
+          {...nameInput(key, noFallback ? signoff[key] ?? "" : checkedName(row, fallbackRow), signoffLocked)}
           placeholder="—"
           maxLength={100}
           readOnly={signoffLocked}
@@ -14548,18 +14727,54 @@ function StockOutLorryPage({
   // before this stage's own Checked by (see checklistHead).
   const preparingCheckedFallback =
     signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
-  const preparingCheckedCell = (row: string, fallbackRow?: string) => (
-    <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
-      {(signoff[`checked:${row}`] ?? (fallbackRow ? signoff[`checked:${fallbackRow}`] : undefined) ?? preparingCheckedFallback) || "—"}
-    </td>
-  );
+  // A name cell in a table: a name box until this page's Submit (prepNamesTextOnly), else text.
+  // key: the signoff key it saves to; shown: what it shows until one is typed; what: for its label.
+  const nameBoxCell = (key: string, shown: string, label: string, what: string) =>
+    prepNamesTextOnly ? (
+      <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{asUsername(signoff[key] ?? shown) || "—"}</td>
+    ) : (
+      <td style={{ verticalAlign: "middle" }}>
+        <input
+          type="text"
+          {...nameInput(key, signoff[key] ?? shown)}
+          placeholder="—"
+          maxLength={100}
+          aria-label={`${label} for ${what} (editable)`}
+          title={nameTitle(key, `Type to change who this is ${label.toLowerCase()}`)}
+          style={{
+            width: "100%",
+            minWidth: "120px",
+            height: "32px",
+            boxSizing: "border-box",
+            padding: "6px 0",
+            verticalAlign: "middle",
+            border: "1px solid transparent",
+            outline: "none",
+            background: "transparent",
+            fontSize: "13px",
+            color: nameBad(key) ? "#b91c1c" : "#000",
+            fontWeight: 600,
+          }}
+        />
+      </td>
+    );
+  // Loading: Preparing's Checked by on a row (a name box until Loading's Submit).
+  const preparingCheckedCell = (row: string, fallbackRow?: string) =>
+    nameBoxCell(
+      `checked:${row}`,
+      (fallbackRow ? signoff[`checked:${fallbackRow}`] : undefined) ?? preparingCheckedFallback,
+      "Checked by",
+      row,
+    );
   // Site Check: Loading's own Loading Checked by, view only (one shade darker, as on Loading).
   const loadingCheckedCell = (row: string, fallbackRow?: string) => (
     <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600, background: "#f1f5f9" }}>
-      {(signoff[`loading_checked:${row}`] ??
-        (fallbackRow ? signoff[`loading_checked:${fallbackRow}`] : undefined) ??
-        signoff.loading_checked) ||
-        "—"}
+      {asUsername(
+        signoff[`loading_checked:${row}`] ??
+          (fallbackRow ? signoff[`loading_checked:${fallbackRow}`] : undefined) ??
+          signoff.loading_checked ??
+          "",
+      ) || "—"}
     </td>
   );
   // The earlier stages' names on a row (view only), before this stage's own Checked by:
@@ -15337,16 +15552,17 @@ function StockOutLorryPage({
         </div>
       )}
 
-      {/* The registered accounts, suggested in every Prepared / Packed / Checked by box */}
+      {/* The registered accounts' usernames, suggested in every Prepared / Packed / Checked by box
+          (the full name shows beside each, to tell people apart) */}
       <datalist id="registered-account-names">
-        {(registeredNames ?? []).map((name) => (
-          <option key={name} value={name} />
+        {(accounts.length > 0 ? accounts : (registeredNames ?? []).map((name) => ({ name, username: "" }))).map((person) => (
+          <option key={person.username || person.name} value={person.username || person.name} label={person.name} />
         ))}
       </datalist>
       {/* Site Checked by: Drivers and Site Supervisors only */}
       <datalist id="site-checker-names">
         {(siteCheckers ?? []).map((person) => (
-          <option key={person.name} value={person.name} />
+          <option key={person.username || person.name} value={person.username || person.name} label={person.name} />
         ))}
       </datalist>
 
@@ -15437,6 +15653,14 @@ function StockOutLorryPage({
                   const keyOf = (field: "box" | "loose") =>
                     view && pickedCustomer ? `${field}|${group.model}|${pickedCustomer.reference}` : `${field}|${group.model}`;
                   const summed = !view && panelHasCustomerPlan(group.model);
+                  // The row's names: a picked customer's own ("panel|<model>|<job>"), else the
+                  // lorry's. On Preparing, a row with no Box / Loose typed shows only its own names
+                  // (no lorry-wide fallback), and clearing its quantities clears them.
+                  const nameRow = view && pickedCustomer ? `panel|${group.model}|${pickedCustomer.reference}` : `panel|${group.model}`;
+                  const rowFilled =
+                    stage !== "preparing" ||
+                    planRowFilled(panelPlan, [`box|${group.model}`, `loose|${group.model}`], view && pickedCustomer ? pickedCustomer.reference : undefined);
+                  const ownNamesOnly = stage === "preparing" && (Boolean(view) || !rowFilled);
                   const serials = siteCheck ? siteSerialsByModel("panel").get(group.model) ?? [] : [];
                   const serialCount = serials.reduce((sum, { scan }) => sum + (scan.qty || 1), 0);
                   const editable = stage === "preparing" && pendingTxs.length > 0 && !summed;
@@ -15455,6 +15679,13 @@ function StockOutLorryPage({
                         onChange={(e) => {
                           const next = e.target.value.replace(/[^0-9]/g, "");
                           setPanelPlan((prev) => ({ ...prev, [keyOf(field)]: next }));
+                          if (next !== "") autoFillPrepared(nameRow);
+                          else
+                            pendingNameClear.current.push({
+                              type: "panel",
+                              model: group.model,
+                              ref: view && pickedCustomer ? pickedCustomer.reference : undefined,
+                            });
                         }}
                         style={{
                           width: "70px",
@@ -15492,12 +15723,14 @@ function StockOutLorryPage({
                       {/* Who prepared this panel model (saved for the lorry as "panel|<model>");
                           starts with who was recorded for the lorry's panels */}
                       {!hidePrepCols && (() => {
-                        const preparedKey = `panel|${group.model}`;
-                        const preparedName = signoff[preparedKey] ?? signoff.panel ?? lorryPackedBy.panel ?? "";
+                        const preparedKey = nameRow;
+                        const preparedName =
+                          signoff[preparedKey] ??
+                          (ownNamesOnly ? "" : signoff[`panel|${group.model}`] ?? signoff.panel ?? lorryPackedBy.panel ?? "");
                         return (
                         <td style={{ verticalAlign: "middle" }}>
                           {prepNamesTextOnly ? (
-                            <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
+                            <span style={{ color: "#000", fontWeight: 600 }}>{asUsername(preparedName) || "—"}</span>
                           ) : (
                             <input
                               type="text"
@@ -15526,9 +15759,11 @@ function StockOutLorryPage({
                         </td>
                         );
                       })()}
-                      {earlierCheckedCells(`panel|${group.model}`)}
+                      {earlierCheckedCells(nameRow, view ? `panel|${group.model}` : undefined)}
                       {/* Site Check: the progress here; each serial below has its own Site Checked by */}
-                      {siteCheck ? siteProgressCell(serialCount, group.total) : checkedCell(`panel|${group.model}`, `the ${group.model} panels`)}
+                      {siteCheck
+                        ? siteProgressCell(serialCount, group.total)
+                        : checkedCell(nameRow, `the ${group.model} panels`, view ? `panel|${group.model}` : undefined, ownNamesOnly)}
                       {siteCheck && <td />}
                     </tr>
                     {siteCheck && siteSerialRows("panel", group.model, serials, 4, groupIndex === 0)}
@@ -15583,9 +15818,17 @@ function StockOutLorryPage({
                     const rowEditable = editable && !summed;
                     const serials = siteCheck ? siteSerialsByModel(cat).get(group.model) ?? [] : [];
                     const load = unitPlanLoad(view ? view.plan : unitPlanLorry, cat, group, loadSuggest);
+                    // The row's names: a picked customer's own ("<cat>|<model>|<job>"), else the
+                    // lorry's. On Preparing, a row with no Qty Loaded typed shows only its own names
+                    // (no lorry-wide fallback), and clearing its quantity clears them.
+                    const nameRow = qtyKey;
+                    const rowFilled =
+                      stage !== "preparing" || planRowFilled(unitPlan, [planKey], view && pickedCustomer ? pickedCustomer.reference : undefined);
+                    const ownNamesOnly = stage === "preparing" && (Boolean(view) || !rowFilled);
                     // Who prepared this model (saved for the lorry as "<cat>|<model>"); starts with
                     // who was recorded for the lorry's inverters / batteries.
-                    const preparedName = signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "";
+                    const preparedName =
+                      signoff[nameRow] ?? (ownNamesOnly ? "" : signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "");
                     return (
                       <Fragment key={group.model}>
                       <tr>
@@ -15616,6 +15859,8 @@ function StockOutLorryPage({
                               onChange={(e) => {
                                 const next = e.target.value.replace(/[^0-9]/g, "");
                                 setUnitPlan((prev) => ({ ...prev, [qtyKey]: next }));
+                                if (next !== "") autoFillPrepared(nameRow);
+                                else pendingNameClear.current.push({ type: "unit", cat, model: group.model, ref: view && pickedCustomer ? pickedCustomer.reference : undefined });
                               }}
                               style={{
                                 width: "70px",
@@ -15636,16 +15881,16 @@ function StockOutLorryPage({
                         {!hidePrepCols && (
                         <td style={{ verticalAlign: "middle" }}>
                           {prepNamesTextOnly ? (
-                            <span style={{ color: "#000", fontWeight: 600 }}>{preparedName || "—"}</span>
+                            <span style={{ color: "#000", fontWeight: 600 }}>{asUsername(preparedName) || "—"}</span>
                           ) : (
                             <input
                               type="text"
-                              {...nameInput(planKey, preparedName, signoffLocked)}
+                              {...nameInput(nameRow, preparedName, signoffLocked)}
                               placeholder="—"
                               maxLength={100}
                               readOnly={signoffLocked}
                               aria-label={signoffLocked ? `Prepared by for ${group.model}` : `Prepared by for ${group.model} (editable)`}
-                              title={nameTitle(planKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model}`)}
+                              title={nameTitle(nameRow, signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model}`)}
                               style={{
                                 width: "100%",
                                 minWidth: "120px",
@@ -15657,16 +15902,16 @@ function StockOutLorryPage({
                                 outline: "none",
                                 background: "transparent",
                                 fontSize: "13px",
-                                color: nameBad(planKey) ? "#b91c1c" : "#000",
+                                color: nameBad(nameRow) ? "#b91c1c" : "#000",
                                 fontWeight: 600,
                               }}
                             />
                           )}
                         </td>
                         )}
-                        {earlierCheckedCells(planKey)}
+                        {earlierCheckedCells(nameRow, view ? planKey : undefined)}
                         {/* Site Check: the progress here; each serial below has its own Site Checked by */}
-                        {siteCheck ? siteProgressCell(serials.length, group.total) : checkedCell(planKey, `the ${group.model}`)}
+                        {siteCheck ? siteProgressCell(serials.length, group.total) : checkedCell(nameRow, `the ${group.model}`, view ? planKey : undefined, ownNamesOnly)}
                         {siteCheck && <td />}
                       </tr>
                       {siteCheck && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
@@ -15912,8 +16157,14 @@ function StockOutLorryPage({
                               )}
                               <td>{mt.label}</td>
                               <td className={styles.num}>{box || "—"}</td>
-                              {/* Who packed this item for this customer */}
-                              {!hidePrepCols && <td>{packedNameOf(mt.material, tx.reference) || "—"}</td>}
+                              {/* Who packed this item for this customer (a name box until Submit) */}
+                              {!hidePrepCols &&
+                                nameBoxCell(
+                                  customerRowKey(mt.material, tx.reference),
+                                  packedNameOf(mt.material, tx.reference),
+                                  "Packed by",
+                                  `${mt.label} for ${tx.schedule?.customerName ?? tx.party}`,
+                                )}
                               {earlierCheckedCells(customerRowKey(mt.material, tx.reference), mt.material)}
                               {/* This stage's Checked by for this item: typed here, until Submit (Site
                                   Check: one per customer row) */}
