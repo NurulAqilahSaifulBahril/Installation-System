@@ -85,7 +85,9 @@ async function picturesReady(root: HTMLElement): Promise<void> {
 }
 
 // onePage: shrink the report to fit a single A4 page instead of running over several.
-export async function downloadReportPdf(report: HTMLElement, fileName: string, onePage = false): Promise<void> {
+// `keywords`: data kept inside the PDF's properties (not on the page), e.g. the Item List's
+// quantities, so uploading the PDF again can read them back exactly.
+export async function downloadReportPdf(report: HTMLElement, fileName: string, onePage = false, keywords?: string): Promise<void> {
   const [{ default: html2canvas }, { jsPDF }] = await Promise.all([import("html2canvas"), import("jspdf")]);
   const { copy, remove } = paperCopy(report);
   let canvas: HTMLCanvasElement;
@@ -118,6 +120,7 @@ export async function downloadReportPdf(report: HTMLElement, fileName: string, o
   }
 
   const pdf = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  if (keywords) pdf.setProperties({ keywords });
   const margin = 10;
   const pageWidth = pdf.internal.pageSize.getWidth() - margin * 2;
   const pageHeight = pdf.internal.pageSize.getHeight() - margin * 2;
@@ -164,7 +167,7 @@ export function reportFileName(...parts: Array<string | undefined | null>): stri
 }
 
 // The download icon button for a report pop-up's header.
-export function DownloadReportButton({ fileName, onePage = false }: { fileName: string; onePage?: boolean }) {
+export function DownloadReportButton({ fileName, onePage = false, keywords }: { fileName: string; onePage?: boolean; keywords?: string }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   async function onClick(event: MouseEvent<HTMLButtonElement>) {
@@ -173,7 +176,7 @@ export function DownloadReportButton({ fileName, onePage = false }: { fileName: 
     setBusy(true);
     setFailed(false);
     try {
-      await downloadReportPdf(report, fileName, onePage);
+      await downloadReportPdf(report, fileName, onePage, keywords);
     } catch (error) {
       console.error("Report download failed", error);
       setFailed(true);

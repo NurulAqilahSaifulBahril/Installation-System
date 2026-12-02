@@ -7,6 +7,7 @@ import SerialCamera from "./SerialCamera";
 import { readCodesFromPhoto } from "./serial-scanner";
 import PoVerificationPage from "./PoVerification";
 import { DownloadReportButton, reportFileName } from "./ReportDownload";
+import { encodeItemList } from "@/lib/item-list-pdf";
 import { DeliveryOrderDialog } from "./DeliveryOrder";
 import { LorryTimeline, type TimelineRun } from "./LorryTimeline";
 import { watchDeliveryRuns } from "./delivery-feed";
@@ -1052,21 +1053,34 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
       const add = (category: "panel" | "inverter" | "battery", text: string, code: string) =>
         (text || "")
           .split("\n")
+          // Two items on one line, joined by "+" or "&" ("1 x R5-5K-S2 + 1 x M2-1k-s2"): one each.
+          .flatMap((line) => line.split(/\s+[+&]\s+(?=\d+\s*[xX]?\s)/))
           .map((line) => line.trim())
           // "+" between items and "ADD ON" before one are only wording.
-          .map((line) => line.replace(/^(\+\s*)?add[\s-]*on\s*/i, "").trim())
+          .map((line) => line.replace(/^[&+(\s]*add[\s-]*on\b\s*/i, "").replace(/^[&+]\s*/, "").trim())
           .filter((line) => /[a-z0-9]/i.test(line) && !notReal(line))
           .forEach((line, n) => {
             const parsed = parseCountedItem(line);
             // An add-on written in the cell that is not this cell's kind of unit (e.g. "ADD ON
             // 1 X ATS" under Battery) goes with the electrical / mounting items instead.
             const group = classifyInvoiceLines([line])[0]?.group;
-            if (group === "electrical" || group === "mounting") {
-              out.push({ category: group, model: parsed.name || line, qty: null, serialised: false });
+            // Inverter / Battery cells also hold notes and extras that are not units:
+            // "(Brand : Armorvolt)", "*Collect back 19pcs JINKO 620W" (notes: left out) and EV
+            // wallboxes / chargers, capacitor banks, FOC gifts (electrical items).
+            if (category !== "panel" && (/^\(?\s*brand\s*:/i.test(line) || /collect\s*back/i.test(line))) return;
+            // (A line naming an inverter is one, e.g. "*Need conceal* 1 X H2-8K-LS2 Hybrid Inverter".)
+            const extra =
+              category !== "panel" &&
+              !/inverte/i.test(line) &&
+              /wall\s*box|charger|cap(acitor)?\s*bank|fire\s*extinguisher|^\W*foc\b/i.test(line);
+            if (group === "electrical" || group === "mounting" || extra) {
+              out.push({ category: group === "mounting" ? "mounting" : "electrical", model: parsed.name || line, qty: null, serialised: false });
               return;
             }
+            // A battery written in the Inverter cell ("1 X B2-16.0-LV") is a battery.
+            const unitCategory = category === "inverter" && /\bB\d+-\d/i.test(parsed.name) ? "battery" : category;
             out.push({
-              category,
+              category: unitCategory,
               model: parsed.name || line,
               qty: parsed.qty ?? (category === "panel" ? panelQty || null : 1),
               serialised: true,
@@ -1083,7 +1097,7 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
     const usesStopItems = slotDays.some((day) => stopItems[day]);
     // One Stock Out row per slot when the Delivery Schedule sets the items per stop (a job on two
     // lorries carries different items on each); else one row for the job, as before.
-    const slots: { day: string | null; lines: StockOutLine[]; unitsOnly: boolean }[] = usesStopItems
+    const slots: { day: string | null; lines: StockOutLine[]; unitsOnly: boolean; ownUnits?: boolean }[] = usesStopItems
       ? slotDays.map((day) => {
           const items = stopItems[day];
           if (!items) return { day, lines, unitsOnly: false };
@@ -1094,7 +1108,7 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
           const bulk = lines.filter(
             (line) => !line.serialised && !unitsOnly && (line.category !== "mounting" || hasPanels),
           );
-          return { day, lines: [...units, ...bulk], unitsOnly };
+          return { day, lines: [...units, ...bulk], unitsOnly, ownUnits: true };
         })
       : [{ day: null, lines, unitsOnly: false }];
     slots.forEach((slot, slotIndex) => {
@@ -1106,6 +1120,17 @@ function liveStockOutRows(jobs: ScheduledJobPayload[]): StockTransaction[] {
             ...schedule,
             slotDate: slot.day,
             slotDates: [slot.day],
+            // Inverter: as the Delivery Schedule's cell for this stop ("R6-20K-T2-32 +
+            // H2-12K-LT2"), not the invoice's; none on this stop shows "—".
+            ...(slot.ownUnits
+              ? {
+                  inverterModel:
+                    slot.lines
+                      .filter((line) => line.category === "inverter" && line.serialised)
+                      .map((line) => inverterModelCode(line.model))
+                      .join(" + ") || "—",
+                }
+              : {}),
             ...(slot.unitsOnly ? { unitsOnly: true, commercial: false } : {}),
           };
     const first = lines[0];
@@ -6047,11 +6072,6 @@ function StockOutVerificationPage({
             )}
             {tab === "mounting" && (
               <div className={styles.mountPanel}>
-                <p className={styles.itemDesc}>
-                  Count the runs of panels on the PV drawing (a run is a column or row of panels sharing one pair of rails).
-                  Hover over (or tap) a Qty box to see the suggested quantity in grey, and press Enter to use it.
-                  Suggestions come from the staff's MIBET record; the warehouse confirms each quantity.
-                </p>
                 <div className={styles.mountForm}>
                   <label className={styles.bankingFieldLabel}>
                     System
@@ -6091,7 +6111,7 @@ function StockOutVerificationPage({
                       </select>
                     </label>
                   )}
-                  <label className={styles.bankingFieldLabel}>
+                  <label className={`${styles.bankingFieldLabel} ${styles.mountRunsField}`}>
                     Runs of panels (each on its own pair of rails)
                     <input
                       type="number"
@@ -6543,7 +6563,18 @@ function StockOutVerificationPage({
             <div className={styles.transferReportHead}>
               <div style={{ display: "flex", gap: "8px", marginLeft: "auto" }}>
                 {/* Stock Out Verification report: always one A4 page */}
-                <DownloadReportButton fileName={reportFileName("Dispatch-Report", schedule?.jobId ?? tx.reference)} onePage />
+                {/* The PDF also carries the quantities (hidden), so uploading it fills them back in */}
+                <DownloadReportButton
+                  fileName={reportFileName("Dispatch-Report", schedule?.jobId ?? tx.reference)}
+                  onePage
+                  keywords={encodeItemList({
+                    job: tx.reference,
+                    customer: tx.party ?? "",
+                    mountSystem,
+                    mounting: Object.fromEntries(Object.entries(partQty).filter(([, value]) => value.trim() !== "")),
+                    electrical: Object.fromEntries(Object.entries(elecQty).filter(([, value]) => value.trim() !== "")),
+                  })}
+                />
                 <button type="button" className={styles.btnActionGhost} onClick={() => setReportOpen(false)}>
                   Close
                 </button>
@@ -12898,6 +12929,19 @@ function panelPlanLoad(plan: Record<string, string>, group: PanelLoadGroup, sugg
   return { box, loose, loaded, short: Math.max(0, group.total - loaded), spare: Math.max(0, loaded - group.total) };
 }
 
+// The lorry's panels, all models together: its Box Qty / Loose Qty ("box", "loose"), else (a
+// lorry saved per model) the sum of its models' figures. Short / spare as panelPlanLoad.
+function lorryPanelLoad(plan: Record<string, string>, groups: PanelLoadGroup[], suggest = true) {
+  const total = groups.reduce((sum, group) => sum + group.total, 0);
+  const models = groups.map((group) => panelPlanLoad(plan, group, suggest));
+  const num = (value: string | undefined, fallback: number) =>
+    value === undefined ? fallback : Math.max(0, Math.round(Number(value) || 0));
+  const box = num(plan.box, models.reduce((sum, model) => sum + model.box, 0));
+  const loose = num(plan.loose, models.reduce((sum, model) => sum + model.loose, 0));
+  const loaded = box * PANEL_BOX_SIZE + loose;
+  return { box, loose, loaded, short: Math.max(0, total - loaded), spare: Math.max(0, loaded - total) };
+}
+
 // Inverters / batteries on Stock Out › Preparing: a checklist table like the panels' (no
 // scanning), one row per model with the Qty loaded ("<cat>|<model>", saved as "unit_plan").
 function unitLoadGroups(txs: StockTransaction[], cat: "inverter" | "battery"): PanelLoadGroup[] {
@@ -13023,6 +13067,150 @@ function SignoffInfo({ note }: { note?: string }) {
         </span>
       )}
     </span>
+  );
+}
+
+// An uploaded Item List PDF as the server read it (app/api/warehouse/item-list-read).
+type ItemListRead = {
+  source: "system" | "text";
+  job: string;
+  customerName: string;
+  mountingSystem: "mibet" | "winstar" | "unknown";
+  mounting: { name: string; qty: number }[];
+  electrical: { name: string; qty: number }[];
+  unmatched: string[];
+};
+
+// What Fill in writes for one customer: per section the PDF has quantities for, the whole list
+// (a part the PDF leaves empty is cleared, "" ); a section the PDF says nothing about is left out.
+function itemListChanges(
+  read: ItemListRead,
+  now: { mounting: Record<string, string>; electrical: Record<string, string> },
+): { title: string; kind: "mounting_part" | "electrical_part"; rows: { name: string; pdf: string; now: string }[] }[] {
+  const isComm = (name: string) => COMMERCIAL_PART_NAMES.has(name);
+  const rowsOf = (pdf: { name: string; qty: number }[], current: Record<string, string>, keep: (name: string) => boolean) => {
+    if (pdf.length === 0) return [];
+    const fromPdf = new Map(pdf.map((item) => [item.name, String(item.qty)]));
+    const names = Array.from(
+      new Set([...pdf.map((item) => item.name), ...Object.keys(current).filter((name) => keep(name) && (current[name] ?? "").trim() !== "")]),
+    );
+    return names.map((name) => ({ name, pdf: fromPdf.get(name) ?? "", now: (current[name] ?? "").trim() }));
+  };
+  return [
+    { title: "Mounting Structure", kind: "mounting_part" as const, rows: rowsOf(read.mounting, now.mounting, () => true) },
+    {
+      title: "Electrical Item",
+      kind: "electrical_part" as const,
+      rows: rowsOf(read.electrical.filter((item) => !isComm(item.name)), now.electrical, (name) => !isComm(name)),
+    },
+    {
+      title: "Special Material",
+      kind: "electrical_part" as const,
+      rows: rowsOf(read.electrical.filter((item) => isComm(item.name)), now.electrical, isComm),
+    },
+  ].filter((section) => section.rows.length > 0);
+}
+
+// Upload Item List: what the PDF says next to what the system has, checked before Fill in.
+function ItemListCheckPopup({
+  read,
+  fileName,
+  customer,
+  now,
+  onCancel,
+  onFillIn,
+}: {
+  read: ItemListRead;
+  fileName: string;
+  // The customer it will fill in.
+  customer: string;
+  now: { mounting: Record<string, string>; electrical: Record<string, string> };
+  onCancel: () => void;
+  onFillIn: () => void;
+}) {
+  const sections = itemListChanges(read, now);
+  const changes = sections.reduce((sum, section) => sum + section.rows.filter((row) => row.pdf !== row.now).length, 0);
+  const norm = (name: string) => name.toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+  const otherCustomer =
+    read.customerName !== "" && customer !== "" && !norm(customer).includes(norm(read.customerName)) && !norm(read.customerName).includes(norm(customer));
+  const cell: CSSProperties = { border: "1px solid #d0d5dd", padding: "6px 8px", textAlign: "left" };
+  return (
+    <div className={styles.bankingReceiptBackdrop} onClick={onCancel}>
+      <div className={styles.custPopup} role="dialog" aria-modal="true" aria-label="Check the uploaded Item List" onClick={(e) => e.stopPropagation()}>
+        <div className={styles.custPopupHead}>
+          <strong style={{ fontSize: "17px", color: "#000" }}>Item List for {customer}</strong>
+          <button type="button" className={styles.custPopupClose} onClick={onCancel} aria-label="Close">
+            ×
+          </button>
+        </div>
+        <p className={styles.note} style={{ margin: "4px 0 12px" }}>
+          {fileName}
+          {read.customerName ? ` · Customer on the PDF: ${read.customerName}` : ""}
+          {read.mountingSystem !== "unknown" ? ` · ${read.mountingSystem === "mibet" ? "MIBET" : "WINSTAR"}` : ""}
+        </p>
+        {otherCustomer && (
+          <p style={{ color: "#b42318", fontWeight: 600, margin: "0 0 12px" }}>
+            This PDF is for {read.customerName}, not {customer}. Check it is the right file.
+          </p>
+        )}
+        {sections.length === 0 ? (
+          <p className={styles.note}>No quantities were found in this PDF. Nothing to fill in.</p>
+        ) : (
+          <>
+            <p className={styles.note} style={{ margin: "0 0 10px" }}>
+              {read.source === "text" ? "Read from the PDF's text: check each number. " : ""}
+              Quantities that change are in yellow. A part the PDF leaves empty is cleared. Nothing is saved until you press Fill in.
+            </p>
+            {sections.map((section) => (
+              <div key={section.title} style={{ marginBottom: "14px" }}>
+                <div style={{ fontWeight: 700, color: "#000", marginBottom: "6px" }}>{section.title}</div>
+                <table style={{ borderCollapse: "collapse", width: "100%" }}>
+                  <thead>
+                    <tr>
+                      <th style={cell}>Item</th>
+                      <th style={{ ...cell, textAlign: "right" }}>Item List PDF</th>
+                      <th style={{ ...cell, textAlign: "right" }}>Now in system</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {section.rows.map((row) => {
+                      const changed = row.pdf !== row.now;
+                      return (
+                        <tr key={row.name} style={changed ? { background: "#fff4cc" } : undefined}>
+                          <td style={cell}>{row.name}</td>
+                          <td style={{ ...cell, textAlign: "right", fontWeight: changed ? 700 : 400 }}>{row.pdf || "—"}</td>
+                          <td style={{ ...cell, textAlign: "right" }}>{row.now || "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ))}
+          </>
+        )}
+        {read.unmatched.length > 0 && (
+          <div style={{ marginBottom: "14px" }}>
+            <div style={{ fontWeight: 700, color: "#bf9000", marginBottom: "4px" }}>Not filled in (enter by hand if needed)</div>
+            <ul style={{ margin: 0, paddingLeft: "18px" }}>
+              {read.unmatched.map((text, i) => (
+                <li key={i}>{text}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+          <button type="button" className={styles.btnActionGhost} onClick={onCancel}>
+            Cancel
+          </button>
+          {sections.length > 0 && (
+            <button type="button" className={styles.btnActionPrimary} disabled={changes === 0} onClick={onFillIn}>
+              {changes === 0 ? "Already the same" : `Fill in (${changes} change${changes === 1 ? "" : "s"})`}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -13531,6 +13719,13 @@ function StockOutLorryPage({
   const panelPlanLorry: Record<string, string> = Object.fromEntries(
     Object.entries(panelPlan).filter(([key]) => !isCustomerPlanKey(key)),
   );
+  // Box / Loose Qty for the whole lorry, all panel models together ("box", "loose"). A lorry
+  // saved before had them per model ("box|<model>"): those count as their sum until retyped.
+  const panelLorryPlanned = panelPlanLorry.box !== undefined || panelPlanLorry.loose !== undefined;
+  const panelPlanPerModel = Object.entries(panelPlanLorry).some(
+    ([key, value]) => (key.startsWith("box|") || key.startsWith("loose|")) && value.trim() !== "",
+  );
+  const panelLorryLoad = lorryPanelLoad(panelPlanLorry, panelGroups, loadSuggest);
   const unitPlanLorry: Record<string, string> = { ...unitPlan };
   (
     [
@@ -13605,14 +13800,15 @@ function StockOutLorryPage({
   useEffect(() => {
     if (!panelPlanLoaded.current) return;
     const timer = setTimeout(() => {
-      const entries = panelGroups
-        .flatMap((group) => {
-          const load = panelPlanLoad(panelPlanLorry, group, loadSuggest);
-          return [
-            { kind: "panel_plan" as const, key: `box|${group.model}`, value: String(load.box) },
-            { kind: "panel_plan" as const, key: `loose|${group.model}`, value: String(load.loose) },
-          ].filter(({ key }) => loadSuggest || (panelPlanLorry[key] ?? "").trim() !== "");
-        });
+      // The lorry's Box / Loose Qty (all models), plus any older per-model figures as saved.
+      const entries = [
+        ...(["box", "loose"] as const)
+          .filter((field) => loadSuggest || (panelPlanLorry[field] ?? "").trim() !== "")
+          .map((field) => ({ kind: "panel_plan" as const, key: field, value: String(panelLorryLoad[field]) })),
+        ...Object.entries(panelPlanLorry)
+          .filter(([key, value]) => (key.startsWith("box|") || key.startsWith("loose|")) && value.trim() !== "")
+          .map(([key, value]) => ({ kind: "panel_plan" as const, key, value: value.trim() })),
+      ];
       void fetch("/api/warehouse/entries", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -13742,6 +13938,104 @@ function StockOutLorryPage({
         const older = commercial ? "" : jobVal(tx.reference, "electrical_box", "boxes");
         return [{ tx, item: older ? "All items" : "—", box: older }];
       });
+  // Merged tables (Preparing and Loading): a picked card's table takes the customer table's place,
+  // one row per customer with its Slot, Customer and Agent first; tapping a row still picks that
+  // customer (its figures on the cards; Mounting / Electrical / Special Material: its own table
+  // below). Site Check keeps the customer table above its own tables (serials under each model).
+  const mergedTables = !siteCheck;
+  // Shaded columns (invoice Pcs, Loading Checked by): the customer table's grey on merged tables.
+  const shadeTd = mergedTables ? "rgba(0, 0, 0, 0.06)" : "#f1f5f9";
+  const shadeTh = mergedTables ? "rgba(0, 0, 0, 0.1)" : "#e2e8f0";
+  const leadCols = [{ label: "Slot" }, { label: "Customer" }, { label: "Agent" }];
+  // A customer's Slot, Customer and Agent cells (rowSpan: one cell for its several rows).
+  const leadCells = (tx: StockTransaction, rowSpan?: number) => {
+    const schedule = tx.schedule;
+    const eta = lookupEta(etaLookup, tx, lorryDay);
+    const slotTime = eta ? sheetClock(eta.slotTime) || eta.slotTime : "";
+    return (
+      <>
+        <td rowSpan={rowSpan} className={styles.leadCell} style={{ whiteSpace: "nowrap", verticalAlign: "middle" }}>
+          {eta?.slotDate ? (
+            <>
+              {isoDateLabel(eta.slotDate)}
+              {slotTime && <div style={{ color: "#555" }}>{slotTime}</div>}
+            </>
+          ) : (
+            "—"
+          )}
+        </td>
+        <td rowSpan={rowSpan} className={styles.leadCell} style={{ verticalAlign: "middle" }}>
+          <div className={styles.lorryCustName}>{schedule?.customerName ?? tx.party}</div>
+          <div className={styles.lorryInvoice}>{schedule?.jobId ?? tx.reference}</div>
+        </td>
+        <td rowSpan={rowSpan} className={`${styles.lorryAgent} ${styles.leadCell}`} style={{ verticalAlign: "middle" }}>
+          {schedule?.agentName || "—"}
+        </td>
+      </>
+    );
+  };
+  // A customer row: tapping it (not its boxes) picks the customer; tapping again goes back to
+  // the lorry. The picked row is yellow with an outline. shared: the row shares a merged cell
+  // with others (a customer's Rail / Hook rows, a panel model's Box Qty): yellow only, since a
+  // row's outline would cut across the merged cell (e.g. through the Agent name).
+  // leadOnly: only the Slot, Customer and Agent cells turn yellow (the Panel table).
+  const pickRowProps = (tx: StockTransaction, shared = false, leadOnly = false) => {
+    const picked = detailRef === tx.reference;
+    const toggle = () => setDetailRef((cur) => (cur === tx.reference ? null : tx.reference));
+    return {
+      className: `${styles.txRowClickable} ${picked ? (leadOnly ? styles.rowPickedLead : styles.rowPicked) : ""}`,
+      tabIndex: 0,
+      title: picked ? "Show the whole lorry on the cards" : "Show this customer on the cards",
+      style: picked && !shared && !leadOnly ? { outline: "2px solid #bf9000", outlineOffset: "-2px" } : undefined,
+      onClick: (e: React.MouseEvent<HTMLTableRowElement>) => {
+        if ((e.target as HTMLElement).closest("input, button, select, textarea, a, label")) return;
+        toggle();
+      },
+      onKeyDown: (e: React.KeyboardEvent<HTMLTableRowElement>) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggle();
+        }
+      },
+    };
+  };
+  // A picked customer's own table in a pop-up (on: else shown in place). ✕, a tap outside or Esc
+  // closes it and goes back to the lorry (the customer row is no longer picked).
+  const popupIf = (on: boolean, title: string, body: React.ReactNode) =>
+    on ? (
+      <div
+        className={styles.bankingReceiptBackdrop}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={() => setDetailRef(null)}
+      >
+        <div className={styles.custPopup} onClick={(e) => e.stopPropagation()}>
+          <div className={styles.custPopupHead}>
+            <h2 className={styles.inspectCardTitle} style={{ margin: 0 }}>
+              {title}
+            </h2>
+            <button type="button" className={styles.custPopupClose} aria-label="Close" title="Close" onClick={() => setDetailRef(null)}>
+              ✕
+            </button>
+          </div>
+          {body}
+        </div>
+      </div>
+    ) : (
+      body
+    );
+  // qtyFor is set only on Mounting Structure / Electrical Item / Special Material.
+  const mountPopupOpen = mergedTables && !!qtyFor;
+  useEffect(() => {
+    if (!mountPopupOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDetailRef(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [mountPopupOpen]);
   // The customer rows of the Mounting Structure table: each customer's Rail and Hook rows.
   const mountTableRows = () =>
     txs
@@ -13805,7 +14099,9 @@ function StockOutLorryPage({
       <div className={styles.tableWrap}>
         <table className={`${styles.detailTable} ${styles.lorryTable}`}>
           {checklistHead(
-            [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
+            mergedTables
+              ? [...leadCols, { label: "Item" }, { label: "Box Qty", num: true }]
+              : [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
             "Packed by",
             true,
           )}
@@ -13815,13 +14111,15 @@ function StockOutLorryPage({
               const span = rows.filter((row) => row.tx.reference === tx.reference).length;
               const number = new Set(rows.slice(0, i + 1).map((row) => row.tx.reference)).size;
               return (
-                <tr key={`${tx.reference}-${item}`}>
-                  {first && (
+                <tr key={`${tx.reference}-${item}`} {...(mergedTables ? pickRowProps(tx, span > 1) : {})}>
+                  {/* Merged table: the customer's Slot, Customer and Agent, merged down its rows */}
+                  {mergedTables && first && leadCells(tx, span)}
+                  {!mergedTables && first && (
                     <td className={styles.num} rowSpan={span} style={{ verticalAlign: "middle" }}>
                       {number}
                     </td>
                   )}
-                  {first && (
+                  {!mergedTables && first && (
                     <td rowSpan={span} style={{ verticalAlign: "middle" }}>
                       {tx.schedule?.customerName ?? tx.party}
                     </td>
@@ -13921,6 +14219,63 @@ function StockOutLorryPage({
     if (value.trim() !== "") autoFillPrepared(customerRowKey(row.itemKey, ref, row.group));
     else pendingNameClear.current.push({ type: "job", itemKey: row.itemKey, ref, group: row.group });
   };
+  // Upload Item List (PDF), Preparing only: read on this server, checked in a pop-up, saved only
+  // on Fill in. A PDF downloaded from the system names its own job; any other PDF fills in the
+  // customer row that is picked.
+  const itemListInput = useRef<HTMLInputElement>(null);
+  const [itemListReading, setItemListReading] = useState(false);
+  const [itemListError, setItemListError] = useState<string | null>(null);
+  const [itemListUpload, setItemListUpload] = useState<{ read: ItemListRead; ref: string; fileName: string } | null>(null);
+  const itemListNow = (ref: string) => {
+    const of = (kind: string) =>
+      Object.fromEntries((entriesByJob[ref] ?? []).filter((entry) => entry.kind === kind).map((entry) => [entry.key, entry.value]));
+    return { mounting: of("mounting_part"), electrical: of("electrical_part") };
+  };
+  async function uploadItemList(file: File) {
+    setItemListError(null);
+    setItemListUpload(null);
+    setItemListReading(true);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch("/api/warehouse/item-list-read", { method: "POST", body: form, credentials: "same-origin" });
+      const data = (await res.json().catch(() => ({}))) as Partial<ItemListRead> & { error?: string };
+      if (!res.ok) throw new Error(data.error || `Could not read the PDF (HTTP ${res.status}).`);
+      const read: ItemListRead = {
+        source: data.source ?? "text",
+        job: data.job ?? "",
+        customerName: data.customerName ?? "",
+        mountingSystem: data.mountingSystem ?? "unknown",
+        mounting: data.mounting ?? [],
+        electrical: data.electrical ?? [],
+        unmatched: data.unmatched ?? [],
+      };
+      const own = read.job ? txs.find((tx) => tx.reference === read.job) : undefined;
+      if (read.job && !own) {
+        throw new Error(`This Item List is for ${read.customerName || read.job}, who is not on this lorry.`);
+      }
+      const target = own ?? pickedCustomer;
+      if (!target) throw new Error("Tap the customer's row first, then upload their Item List.");
+      setItemListUpload({ read, ref: target.reference, fileName: file.name });
+    } catch (error) {
+      setItemListError(`${file.name}: ${error instanceof Error ? error.message : "Could not read the PDF."}`);
+    } finally {
+      setItemListReading(false);
+    }
+  }
+  function fillInItemList() {
+    if (!itemListUpload) return;
+    const { read, ref } = itemListUpload;
+    itemListChanges(read, itemListNow(ref)).forEach((section) =>
+      section.rows.forEach((row) => {
+        if (row.pdf !== row.now) setJobVal(ref, section.kind, row.name, row.pdf);
+      }),
+    );
+    if (read.mounting.length > 0 && read.mountingSystem !== "unknown") setMountSystem(read.mountingSystem);
+    // Show that customer on the cards, as a tap on their row does.
+    setDetailRef(ref);
+    setItemListUpload(null);
+  }
   // Saves an edited customer's quantities (after a short pause), one kind at a time.
   useEffect(() => {
     if (dirtyJobKinds.current.size === 0) return;
@@ -14025,7 +14380,9 @@ function StockOutLorryPage({
     const rowOf = (base: string, ref?: string) => (ref ? `${base}|${ref}` : base);
     pending.forEach((item) => {
       if (item.type === "panel") {
-        if (!planRowFilled(panelPlanLorry, [`box|${item.model}`, `loose|${item.model}`], item.ref)) clear.push(rowOf(`panel|${item.model}`, item.ref));
+        // model "": the lorry's Box / Loose Qty (all models), names on "panel".
+        const bases = item.model ? [`box|${item.model}`, `loose|${item.model}`] : ["box", "loose"];
+        if (!planRowFilled(panelPlanLorry, bases, item.ref)) clear.push(rowOf(item.model ? `panel|${item.model}` : "panel", item.ref));
       } else if (item.type === "unit") {
         if (!planRowFilled(unitPlan, [`${item.cat}|${item.model}`], item.ref)) clear.push(rowOf(`${item.cat}|${item.model}`, item.ref));
       } else if (!rowHasDetails(item.itemKey, item.ref, item.group)) {
@@ -14503,7 +14860,7 @@ function StockOutLorryPage({
   // Special Material tables.
   // Panels count as checked when every panel is scanned OR the lorry's panel boxes photo is taken.
   // Panels: no model short (boxes x 36 + loose covers what the invoices need).
-  const panelChecklistDone = panelGroups.length > 0 && panelGroups.every((group) => panelPlanLoad(panelPlanLorry, group, loadSuggest).short === 0);
+  const panelChecklistDone = panelGroups.length > 0 && panelLorryLoad.short === 0;
   // Who prepared the panels: recorded once, when the Panel table is first opened on Preparing
   // (for the lorry and on each customer with panels, as a full scan used to).
   const recordedPanelChecklist = useRef(false);
@@ -14565,17 +14922,17 @@ function StockOutLorryPage({
   }, [itemPick]);
   const lorryChecks = [
     {
-      label: "Panel (short)",
+      label: "Panel",
       done: panelChecklistDone,
       show: pendingTxs.some((tx) => unitsNeeded(tx, "panel") > 0),
     },
     {
-      label: "Inverter (short)",
+      label: "Inverter",
       done: unitChecklistDone("inverter"),
       show: pendingTxs.some((tx) => unitsNeeded(tx, "inverter") > 0),
     },
     {
-      label: "Battery (short)",
+      label: "Battery",
       done: unitChecklistDone("battery"),
       show: pendingTxs.some((tx) => unitsNeeded(tx, "battery") > 0),
     },
@@ -14603,7 +14960,20 @@ function StockOutLorryPage({
           ),
         )
       : [
-          ...panelGroups.map((group) => ({ row: `panel|${group.model}`, prepared: modelPrepared("panel", group.model) })),
+          // Panels: one row for the lorry (all models).
+          ...(panelGroups.length > 0
+            ? [
+                {
+                  row: "panel",
+                  fallback: `panel|${panelGroups[0].model}`,
+                  prepared:
+                    signoff.panel ??
+                    panelGroups.map((group) => signoff[`panel|${group.model}`]).find((name) => !!name) ??
+                    lorryPackedBy.panel ??
+                    "",
+                },
+              ]
+            : []),
           // Inverters / batteries: one row per customer per model (its own names; a lorry saved
           // before rows were per customer falls back to the model's).
           ...(["inverter", "battery"] as const).flatMap((cat) =>
@@ -14688,11 +15058,12 @@ function StockOutLorryPage({
   const checkedName = (row: string, fallbackRow?: string) =>
     signoff[`${checkKey}:${row}`] ?? (fallbackRow ? signoff[`${checkKey}:${fallbackRow}`] : undefined) ?? checkedFallback;
   // noFallback: only the row's own name (an empty row, or a picked customer's own row).
-  const checkedCell = (row: string, what: string, fallbackRow?: string, noFallback = false) => {
+  // rowSpan: one cell for several customer rows (a merged table's lorry-wide panel names).
+  const checkedCell = (row: string, what: string, fallbackRow?: string, noFallback = false, rowSpan?: number) => {
     const key = `${checkKey}:${row}`;
     return (
       // Loading: Loading Checked by is one shade darker (as the Pcs column).
-      <td style={{ verticalAlign: "middle", ...(stageProp === "verified" ? { background: "#f1f5f9" } : {}) }}>
+      <td rowSpan={rowSpan} style={{ verticalAlign: "middle", ...(stageProp === "verified" ? { background: shadeTd } : {}) }}>
         <input
           type="text"
           {...nameInput(key, noFallback ? signoff[key] ?? "" : checkedName(row, fallbackRow), signoffLocked)}
@@ -14725,11 +15096,11 @@ function StockOutLorryPage({
     signoff.checked ?? Array.from(new Set(txs.map((tx) => verifiedBy[tx.reference]).filter(Boolean))).join(", ");
   // A name cell in a table: a name box until this page's Submit (prepNamesTextOnly), else text.
   // key: the signoff key it saves to; shown: what it shows until one is typed; what: for its label.
-  const nameBoxCell = (key: string, shown: string, label: string, what: string) =>
+  const nameBoxCell = (key: string, shown: string, label: string, what: string, rowSpan?: number) =>
     prepNamesTextOnly ? (
-      <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{asUsername(signoff[key] ?? shown) || "—"}</td>
+      <td rowSpan={rowSpan} style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{asUsername(signoff[key] ?? shown) || "—"}</td>
     ) : (
-      <td style={{ verticalAlign: "middle" }}>
+      <td rowSpan={rowSpan} style={{ verticalAlign: "middle" }}>
         <input
           type="text"
           {...nameInput(key, signoff[key] ?? shown)}
@@ -14755,12 +15126,13 @@ function StockOutLorryPage({
       </td>
     );
   // Loading: Preparing's Checked by on a row (a name box until Loading's Submit).
-  const preparingCheckedCell = (row: string, fallbackRow?: string) =>
+  const preparingCheckedCell = (row: string, fallbackRow?: string, rowSpan?: number) =>
     nameBoxCell(
       `checked:${row}`,
       (fallbackRow ? signoff[`checked:${fallbackRow}`] : undefined) ?? preparingCheckedFallback,
       "Checked by",
       row,
+      rowSpan,
     );
   // Site Check: Loading's own Loading Checked by, view only (one shade darker, as on Loading).
   const loadingCheckedCell = (row: string, fallbackRow?: string) => (
@@ -14775,9 +15147,9 @@ function StockOutLorryPage({
   );
   // The earlier stages' names on a row (view only), before this stage's own Checked by:
   // Loading shows Preparing's Checked by; Site Check also Loading's Loading Checked by.
-  const earlierCheckedCells = (row: string, fallbackRow?: string) => (
+  const earlierCheckedCells = (row: string, fallbackRow?: string, rowSpan?: number) => (
     <>
-      {stage === "verified" && !hidePrepCols && preparingCheckedCell(row, fallbackRow)}
+      {stage === "verified" && !hidePrepCols && preparingCheckedCell(row, fallbackRow, rowSpan)}
       {siteCheck && loadingCheckedCell(row, fallbackRow)}
     </>
   );
@@ -14800,7 +15172,7 @@ function StockOutLorryPage({
         scope="col"
         rowSpan={rowSpan}
         className={col.num ? styles.num : undefined}
-        style={col.shaded ? { background: "#e2e8f0" } : undefined}
+        style={col.shaded ? { background: shadeTh } : undefined}
       >
         {col.label}
       </th>
@@ -14816,7 +15188,7 @@ function StockOutLorryPage({
         </thead>
       );
     }
-    const shade = { background: "#e2e8f0" };
+    const shade = { background: shadeTh };
     // Loading: a handle on the column border (after the item columns) hides / shows Preparing.
     const prepHandle =
       stageProp === "verified" ? (
@@ -15401,6 +15773,35 @@ function StockOutLorryPage({
             </button>
           </div>
         )}
+        {/* Upload a customer's Item List PDF (Preparing): fills in their quantities after a check */}
+        {stage === "preparing" && !siteCheck && (
+          <>
+            <input
+              ref={itemListInput}
+              type="file"
+              accept="application/pdf,.pdf"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void uploadItemList(file);
+              }}
+            />
+            <button
+              type="button"
+              className={styles.btnActionGhost}
+              disabled={itemListReading}
+              onClick={() => itemListInput.current?.click()}
+              title={
+                pickedCustomer
+                  ? `Upload ${pickedCustomer.party ?? "this customer"}'s Item List (PDF) to fill in the quantities`
+                  : "Upload a customer's Item List (PDF) to fill in the quantities"
+              }
+            >
+              {itemListReading ? "Reading PDF…" : "Upload Item List"}
+            </button>
+          </>
+        )}
         {onOpenReport && (
           <button type="button" className={styles.btnActionGhost} onClick={onOpenReport} title="The day's Stock Out Report">
             Report
@@ -15408,6 +15809,21 @@ function StockOutLorryPage({
         )}
         </div>
       </div>
+      {itemListError && (
+        <p className={styles.note} style={{ color: "#b42318", margin: "0 0 12px" }}>
+          {itemListError}
+        </p>
+      )}
+      {itemListUpload && (
+        <ItemListCheckPopup
+          read={itemListUpload.read}
+          fileName={itemListUpload.fileName}
+          customer={txs.find((tx) => tx.reference === itemListUpload.ref)?.party ?? itemListUpload.ref}
+          now={itemListNow(itemListUpload.ref)}
+          onCancel={() => setItemListUpload(null)}
+          onFillIn={fillInItemList}
+        />
+      )}
       {/* "Stock Out", with "Item List - Preparing" (or "- Verified") below, as on Loading */}
       <div style={{ margin: "0 0 12px" }}>
         <h1 id="stockout-lorry-title" className={styles.inspectHeroTitle} style={{ margin: 0 }}>
@@ -15461,12 +15877,74 @@ function StockOutLorryPage({
             ? `Enter this lorry's ${pickedLabel.toLowerCase()} quantities in the table below the cards.`
             : pickedSerial
               ? `Tap a customer to see its ${pickedLabel.toLowerCase()} details.`
-              : "Tap a card to check this lorry's items, or a customer to show it on the cards."}
+              : "Tap a card to check this lorry's items, and a customer row to see its item details."}
         </p>
       )}
 
-      {/* One row per customer on this lorry (above the item cards); a row opens its job page */}
+      {/* Item cards, above the customer table, as on the job page (tap again to show every customer). Which cards show is
+          the lorry's; the figures are the picked customer's when one is picked. */}
       {txs.length > 0 && (
+        <div className={styles.soCards}>
+          {itemCards.map((item, index) =>
+            lorryCards[index].count === 0 ? null : (
+              <button
+                key={item.id}
+                type="button"
+                className={`${styles.soCard} ${itemPick === item.id ? styles.soCardActive : ""}`}
+                aria-pressed={itemPick === item.id}
+                title={
+                  itemPick === item.id
+                    ? "Show all customers"
+                    : item.id === "panel"
+                      ? "Set the panel boxes and loose panels for this lorry"
+                      : item.serial
+                        ? siteCheck
+                          ? `Scan ${item.label.toLowerCase()} for this lorry`
+                          : `Check the ${item.label.toLowerCase()} loaded on this lorry`
+                        : `Show each customer's ${item.label.toLowerCase()}`
+                }
+                onClick={() => setItemPick((cur) => (cur === item.id ? "all" : item.id))}
+              >
+                <span className={styles.soCardLabel}>{item.label}</span>
+                <strong className={styles.soCardNumber}>{item.count}</strong>
+                <span className={styles.soCardSub}>
+                  {/* Mounting Structure / Electrical Item / Special Material: what is entered in the
+                      lorry's own table (a picked customer: what is saved on its job) */}
+                  {/* Panel: the lorry's loading checklist (no scanning) */}
+                  {item.id === "panel"
+                    ? panelChecklistDone
+                      ? "✓ Box / loose set"
+                      : "Panels short"
+                    : (item.id === "inverter" || item.id === "battery") && !siteCheck
+                    ? unitChecklistDone(item.id)
+                      ? "✓ Qty set"
+                      : `${item.label} short`
+                    : pickedCustomer
+                    ? item.sub
+                    : item.id === "mounting"
+                    ? `${lorryMountCount} item count`
+                    : item.id === "electrical"
+                      ? `${lorryElecCount} item count`
+                      : item.id === "commercial"
+                        ? `${lorryCommCount} item count`
+                        : item.sub}
+                </span>
+              </button>
+            ),
+          )}
+        </div>
+      )}
+
+      {/* One row per customer on this lorry (below the item cards). Preparing / Loading: only with no
+          card picked; a picked card's table has these customer rows itself (merged tables). */}
+      {txs.length > 0 && (itemPick === "all" || !mergedTables) && (
+        <>
+        {/* No card picked: a heading as the cards' tables have ("Panels for this lorry") */}
+        {itemPick === "all" && (
+          <h2 className={styles.inspectCardTitle} style={{ margin: "0 0 10px" }}>
+            Customers for this lorry
+          </h2>
+        )}
         <div className={styles.tableWrap} style={{ marginBottom: "14px" }}>
           <table className={`${styles.detailTable} ${styles.lorryTable}`}>
             <thead>
@@ -15546,6 +16024,7 @@ function StockOutLorryPage({
             </tbody>
           </table>
         </div>
+        </>
       )}
 
       {/* The registered accounts' usernames, suggested in every Prepared / Packed / Checked by box
@@ -15562,206 +16041,227 @@ function StockOutLorryPage({
         ))}
       </datalist>
 
-      {/* Item cards, as on the job page (tap again to show every customer). Which cards show is
-          the lorry's; the figures are the picked customer's when one is picked. */}
-      {txs.length > 0 && (
-        <div className={styles.soCards}>
-          {itemCards.map((item, index) =>
-            lorryCards[index].count === 0 ? null : (
-              <button
-                key={item.id}
-                type="button"
-                className={`${styles.soCard} ${itemPick === item.id ? styles.soCardActive : ""}`}
-                aria-pressed={itemPick === item.id}
-                title={
-                  itemPick === item.id
-                    ? "Show all customers"
-                    : item.id === "panel"
-                      ? "Set the panel boxes and loose panels for this lorry"
-                      : item.serial
-                        ? siteCheck
-                          ? `Scan ${item.label.toLowerCase()} for this lorry`
-                          : `Check the ${item.label.toLowerCase()} loaded on this lorry`
-                        : `Show each customer's ${item.label.toLowerCase()}`
-                }
-                onClick={() => setItemPick((cur) => (cur === item.id ? "all" : item.id))}
-              >
-                <span className={styles.soCardLabel}>{item.label}</span>
-                <strong className={styles.soCardNumber}>{item.count}</strong>
-                <span className={styles.soCardSub}>
-                  {/* Mounting Structure / Electrical Item / Special Material: what is entered in the
-                      lorry's own table (a picked customer: what is saved on its job) */}
-                  {/* Panel: the lorry's loading checklist (no scanning) */}
-                  {item.id === "panel"
-                    ? panelChecklistDone
-                      ? "✓ Box / loose set"
-                      : "Panels short"
-                    : (item.id === "inverter" || item.id === "battery") && !siteCheck
-                    ? unitChecklistDone(item.id)
-                      ? "✓ Qty set"
-                      : `${item.label} short`
-                    : pickedCustomer
-                    ? item.sub
-                    : item.id === "mounting"
-                    ? `${lorryMountCount} item count`
-                    : item.id === "electrical"
-                      ? `${lorryElecCount} item count`
-                      : item.id === "commercial"
-                        ? `${lorryCommCount} item count`
-                        : item.sub}
-                </span>
-              </button>
-            ),
-          )}
-        </div>
-      )}
-
       {/* Panel: one row per panel model, with the boxes (36 pcs each) and loose panels loaded */}
       {itemPick === "panel" && panelGroups.length > 0 && (
-        <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
+        // Merged table: on the page as the customer table (no card box)
+        <div className={mergedTables ? styles.mergedBlock : styles.scannerCard} style={{ marginBottom: "14px" }}>
           <h2 className={styles.inspectCardTitle}>Panels for {pickedName ? customerDisplayName(pickedName) : "this lorry"}</h2>
           <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
             One box holds {PANEL_BOX_SIZE} panels. Type the Box Qty and Loose Qty loaded for each model.
           </p>
           <div className={styles.tableWrap}>
             <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-              {/* Panel Pcs: from the invoices (not edited), one shade darker */}
+              {/* Panel Pcs: from the invoices (not edited), black text on white */}
               {checklistHead(
-                [
-                  { label: "Panel Model" },
-                  { label: "Panel Pcs", num: true, shaded: true },
-                  { label: "Box Qty", num: true },
-                  { label: "Loose Qty", num: true },
-                ],
+                mergedTables
+                  ? [
+                      ...leadCols,
+                      { label: "Panel Pcs", num: true },
+                      { label: "Box Qty", num: true },
+                      { label: "Loose Qty", num: true },
+                    ]
+                  : [
+                      { label: "Panel Model" },
+                      { label: "Panel Pcs", num: true },
+                      { label: "Box Qty", num: true },
+                      { label: "Loose Qty", num: true },
+                    ],
                 "Prepared by",
                 false,
                 false,
                 siteCheck,
               )}
               <tbody>
-                {shownGroups(panelGroups).map((lorryGroup, groupIndex) => {
+                {mergedTables
+                  ? (() => {
+                      // Merged table (Preparing / Loading): one row per customer per panel model; Box
+                      // Qty, Loose Qty, Prepared by and Checked by are the lorry's (all models
+                      // together), one cell down every row.
+                      const rows = panelGroups.flatMap((group) =>
+                        txs.filter((tx) => customerUnits(tx, "panel", group.model) > 0).map((tx) => ({ group, tx })),
+                      );
+                      const span = Math.max(1, rows.length);
+                      const nameRow = "panel";
+                      // A lorry saved per model: its first model's names until the lorry has its own.
+                      const legacyRow = panelGroups.length > 0 ? `panel|${panelGroups[0].model}` : undefined;
+                      const legacyName = panelGroups.map((group) => signoff[`panel|${group.model}`]).find((name) => !!name);
+                      // On Preparing, with no Box / Loose typed the names are only the lorry's own, and
+                      // clearing both quantities clears them.
+                      const rowFilled = stage !== "preparing" || planRowFilled(panelPlanLorry, ["box", "loose"]) || panelPlanPerModel;
+                      const ownNamesOnly = stage === "preparing" && !rowFilled;
+                      const editable = stage === "preparing" && pendingTxs.length > 0;
+                      const load = panelLorryLoad;
+                      const shown = (field: "box" | "loose") =>
+                        panelPlanLorry[field] ?? (loadSuggest || panelPlanPerModel ? String(load[field]) : undefined);
+                      const qtyInput = (field: "box" | "loose") =>
+                        editable ? (
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            inputMode="numeric"
+                            aria-label={`${field === "box" ? "Box" : "Loose"} qty for this lorry's panels`}
+                            // Not typed yet: empty (Preparing fills nothing in).
+                            value={panelPlan[field] ?? shown(field) ?? ""}
+                            placeholder="—"
+                            onChange={(e) => {
+                              const next = e.target.value.replace(/[^0-9]/g, "");
+                              setPanelPlan((prev) => ({ ...prev, [field]: next }));
+                              if (next !== "") autoFillPrepared(nameRow);
+                              else pendingNameClear.current.push({ type: "panel", model: "" });
+                            }}
+                            style={{
+                              width: "70px",
+                              height: "32px",
+                              boxSizing: "border-box",
+                              padding: "6px 8px",
+                              border: "1px solid #cbd5e1",
+                              borderRadius: "6px",
+                              fontSize: "13px",
+                              textAlign: "right",
+                              verticalAlign: "middle",
+                            }}
+                          />
+                        ) : (
+                          // Preparing, not typed yet: "—" (nothing is suggested)
+                          shown(field) ?? "—"
+                        );
+                      const preparedName =
+                        signoff[nameRow] ?? (ownNamesOnly ? "" : legacyName ?? lorryPackedBy.panel ?? "");
+                      const lorryCells = (
+                        <>
+                          <td rowSpan={span} className={styles.num} style={{ verticalAlign: "middle" }}>
+                            {qtyInput("box")}
+                            {/* One line under the box (Short or to return); Loose Qty gets the same
+                                height below its box so the two boxes line up */}
+                            {load.short > 0 && (
+                              <span style={{ display: "block", height: "15px", lineHeight: "15px", fontSize: "11px", fontWeight: 700, color: "#b91c1c", whiteSpace: "nowrap" }}>
+                                Short {load.short}
+                              </span>
+                            )}
+                            {load.spare > 0 && (
+                              <span style={{ display: "block", height: "15px", lineHeight: "15px", fontSize: "11px", fontWeight: 700, color: "#b45309", whiteSpace: "nowrap" }}>
+                                {load.spare} to return
+                              </span>
+                            )}
+                          </td>
+                          <td rowSpan={span} className={styles.num} style={{ verticalAlign: "middle" }}>
+                            {qtyInput("loose")}
+                            {(load.short > 0 || load.spare > 0) && <span aria-hidden style={{ display: "block", height: "15px" }} />}
+                          </td>
+                          {/* Who prepared the lorry's panels (saved for the lorry as "panel") */}
+                          {!hidePrepCols && (
+                            <td rowSpan={span} style={{ verticalAlign: "middle" }}>
+                              {prepNamesTextOnly ? (
+                                <span style={{ color: "#000", fontWeight: 600 }}>{asUsername(preparedName) || "—"}</span>
+                              ) : (
+                                <input
+                                  type="text"
+                                  {...nameInput(nameRow, preparedName, signoffLocked)}
+                                  placeholder="—"
+                                  maxLength={100}
+                                  readOnly={signoffLocked}
+                                  aria-label={signoffLocked ? "Prepared by for the panels" : "Prepared by for the panels (editable)"}
+                                  title={nameTitle(nameRow, signoffLocked ? "Submitted: view only" : "Type to change who prepared the panels")}
+                                  style={{
+                                    width: "100%",
+                                    minWidth: "120px",
+                                    height: "32px",
+                                    boxSizing: "border-box",
+                                    padding: "6px 0",
+                                    verticalAlign: "middle",
+                                    border: "1px solid transparent",
+                                    outline: "none",
+                                    background: "transparent",
+                                    fontSize: "13px",
+                                    color: nameBad(nameRow) ? "#1d4ed8" : "#000",
+                                    fontWeight: 600,
+                                  }}
+                                />
+                              )}
+                            </td>
+                          )}
+                          {earlierCheckedCells(nameRow, legacyRow, span)}
+                          {checkedCell(nameRow, "the panels", legacyRow, ownNamesOnly, span)}
+                        </>
+                      );
+                      return rows.map(({ group, tx }, rowIndex) => (
+                        <tr key={`${group.model}|${tx.reference}`} {...pickRowProps(tx, span > 1, true)}>
+                          {leadCells(tx)}
+                          {/* This customer's panels of the model (from the invoice), the model below */}
+                          <td className={styles.num} style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
+                            {customerUnits(tx, "panel", group.model)}
+                            <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#000", whiteSpace: "nowrap" }}>
+                              {group.model}
+                            </span>
+                          </td>
+                          {rowIndex === 0 && lorryCells}
+                        </tr>
+                      ));
+                    })()
+                  : shownGroups(panelGroups).map((lorryGroup, groupIndex) => {
+                  // Site Check: one row per panel model, the serials scanned on site below it.
                   // A picked customer row: Panel Pcs is that customer's own; Box / Loose Qty stay the
-                  // lorry's (view only, "Total for N customers"). They are typed only on the lorry
-                  // view (the card active, no customer row picked).
+                  // lorry's (view only, "Total for N customers").
                   const view = pickedCustomer ? customerPanelView(pickedCustomer, lorryGroup.model) : null;
                   const group = view ? view.group : lorryGroup;
-                  const keyOf = (field: "box" | "loose") => `${field}|${group.model}`;
+                  // Box / Loose Qty: the lorry's (all models), on the first model row; a lorry saved
+                  // per model shows each model's.
+                  const keyOf = (field: "box" | "loose") => (panelLorryPlanned ? field : `${field}|${group.model}`);
+                  const showQty = !panelLorryPlanned || groupIndex === 0;
                   // The lorry's customers with this model (for the remark on a picked row).
                   const customerCount = lorryGroup.customers.length;
                   const totalNote = view ? (
                     <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#555", whiteSpace: "nowrap" }}>
                       Total for {customerCount} customer{customerCount === 1 ? "" : "s"}
                     </span>
+                  ) : panelLorryPlanned && panelGroups.length > 1 ? (
+                    <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#555", whiteSpace: "nowrap" }}>
+                      Lorry total
+                    </span>
                   ) : null;
-                  // The row's names are the lorry's ("panel|<model>"). On Preparing, a row with no
-                  // Box / Loose typed shows only its own names (no lorry-wide fallback), and
-                  // clearing its quantities clears them.
+                  // The row's names: the model's ("panel|<model>"), else the lorry's ("panel").
                   const nameRow = `panel|${group.model}`;
-                  const rowFilled = stage !== "preparing" || planRowFilled(panelPlanLorry, [`box|${group.model}`, `loose|${group.model}`]);
-                  const ownNamesOnly = stage === "preparing" && !rowFilled;
+                  const ownNamesOnly = false;
                   const serials = siteCheck ? siteSerialsByModel("panel").get(group.model) ?? [] : [];
                   const serialCount = serials.reduce((sum, { scan }) => sum + (scan.qty || 1), 0);
-                  const editable = stage === "preparing" && pendingTxs.length > 0 && !view;
-                  // Box / Loose, Short and to-return are the lorry's (the whole model's).
-                  const load = panelPlanLoad(panelPlanLorry, lorryGroup, loadSuggest);
-                  const qtyInput = (field: "box" | "loose", value: number) =>
-                    editable ? (
-                      <input
-                        type="number"
-                        min={0}
-                        step={1}
-                        inputMode="numeric"
-                        aria-label={`${field === "box" ? "Box" : "Loose"} qty for ${group.model}`}
-                        // Not typed yet: empty (Preparing fills nothing in).
-                        value={panelPlan[keyOf(field)] ?? (loadSuggest ? String(value) : "")}
-                        placeholder="—"
-                        onChange={(e) => {
-                          const next = e.target.value.replace(/[^0-9]/g, "");
-                          setPanelPlan((prev) => ({ ...prev, [keyOf(field)]: next }));
-                          if (next !== "") autoFillPrepared(nameRow);
-                          else pendingNameClear.current.push({ type: "panel", model: group.model });
-                        }}
-                        style={{
-                          width: "70px",
-                          height: "32px",
-                          boxSizing: "border-box",
-                          padding: "6px 8px",
-                          border: "1px solid #cbd5e1",
-                          borderRadius: "6px",
-                          fontSize: "13px",
-                          textAlign: "right",
-                          verticalAlign: "middle",
-                        }}
-                      />
-                    ) : (
+                  const load = panelLorryPlanned ? panelLorryLoad : panelPlanLoad(panelPlanLorry, lorryGroup, loadSuggest);
+                  const qtyCell = (field: "box" | "loose", value: number) =>
+                    showQty ? (
                       <>
-                        {/* Preparing, not typed yet: "—" (nothing is suggested) */}
                         {panelPlanLorry[keyOf(field)] ?? (loadSuggest ? value : "—")}
                         {totalNote}
                       </>
-                    );
+                    ) : null;
                   return (
                     <Fragment key={group.model}>
                     <tr>
                       <td>
                         <strong>{group.model}</strong>
                         {/* Short / to return: the lorry's, shown on the lorry view only */}
-                        {!view && load.short > 0 && (
+                        {!view && showQty && load.short > 0 && (
                           <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
                         )}
-                        {!view && load.spare > 0 && (
+                        {!view && showQty && load.spare > 0 && (
                           <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b45309" }}>
                             {load.spare} to return after install
                           </span>
                         )}
                       </td>
-                      <td className={styles.num} style={{ verticalAlign: "middle", background: "#f1f5f9", fontWeight: 600 }}>{group.total}</td>
-                      <td className={styles.num} style={{ verticalAlign: "middle" }}>{qtyInput("box", load.box)}</td>
-                      <td className={styles.num} style={{ verticalAlign: "middle" }}>{qtyInput("loose", load.loose)}</td>
-                      {/* Who prepared this panel model (saved for the lorry as "panel|<model>");
-                          starts with who was recorded for the lorry's panels */}
-                      {!hidePrepCols && (() => {
-                        const preparedKey = nameRow;
-                        const preparedName =
-                          signoff[preparedKey] ??
-                          (ownNamesOnly ? "" : signoff[`panel|${group.model}`] ?? signoff.panel ?? lorryPackedBy.panel ?? "");
-                        return (
-                        <td style={{ verticalAlign: "middle" }}>
-                          {prepNamesTextOnly ? (
-                            <span style={{ color: "#000", fontWeight: 600 }}>{asUsername(preparedName) || "—"}</span>
-                          ) : (
-                            <input
-                              type="text"
-                              {...nameInput(preparedKey, preparedName, signoffLocked)}
-                              placeholder="—"
-                              maxLength={100}
-                              readOnly={signoffLocked}
-                              aria-label={signoffLocked ? `Prepared by for ${group.model}` : `Prepared by for ${group.model} (editable)`}
-                              title={nameTitle(preparedKey, signoffLocked ? "Submitted: view only" : `Type to change who prepared the ${group.model} panels`)}
-                              style={{
-                                width: "100%",
-                                minWidth: "120px",
-                                height: "32px",
-                                boxSizing: "border-box",
-                                padding: "6px 0",
-                                verticalAlign: "middle",
-                                border: "1px solid transparent",
-                                outline: "none",
-                                background: "transparent",
-                                fontSize: "13px",
-                                color: nameBad(preparedKey) ? "#1d4ed8" : "#000",
-                                fontWeight: 600,
-                              }}
-                            />
-                          )}
+                      <td className={styles.num} style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{group.total}</td>
+                      <td className={styles.num} style={{ verticalAlign: "middle" }}>{qtyCell("box", load.box)}</td>
+                      <td className={styles.num} style={{ verticalAlign: "middle" }}>{qtyCell("loose", load.loose)}</td>
+                      {/* Who prepared the panels: the model's, else the lorry's */}
+                      {!hidePrepCols && (
+                        <td style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
+                          {asUsername(signoff[nameRow] ?? signoff.panel ?? lorryPackedBy.panel ?? "") || "—"}
                         </td>
-                        );
-                      })()}
-                      {earlierCheckedCells(nameRow, view ? `panel|${group.model}` : undefined)}
+                      )}
+                      {earlierCheckedCells(nameRow, "panel")}
                       {/* Site Check: the progress here; each serial below has its own Site Checked by */}
                       {siteCheck
                         ? siteProgressCell(serialCount, group.total)
-                        : checkedCell(nameRow, `the ${group.model} panels`, view ? `panel|${group.model}` : undefined, ownNamesOnly)}
+                        : checkedCell(nameRow, `the ${group.model} panels`, "panel", ownNamesOnly)}
                       {siteCheck && <td />}
                     </tr>
                     {siteCheck && siteSerialRows("panel", group.model, serials, 4, groupIndex === 0)}
@@ -15782,41 +16282,64 @@ function StockOutLorryPage({
         const label = cat === "inverter" ? "Inverter" : "Battery";
         const editable = stage === "preparing" && pendingTxs.length > 0;
         return (
-          <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
+          <div className={mergedTables ? styles.mergedBlock : styles.scannerCard} style={{ marginBottom: "14px" }}>
             <h2 className={styles.inspectCardTitle}>{label === "Battery" ? "Batteries" : "Inverters"} for {pickedName ? customerDisplayName(pickedName) : "this lorry"}</h2>
             {editable && (
               <p className={styles.note} style={{ margin: "0 0 10px", color: "#000" }}>
-                Count each {label.toLowerCase()} model loaded and type it in Qty Loaded.
+                Count each {label.toLowerCase()} model loaded and type it in Box Qty.
               </p>
             )}
             <div className={styles.tableWrap}>
               <table className={`${styles.detailTable} ${styles.lorryTable}`}>
-                {/* Pcs: from the invoices (not edited), one shade darker */}
+                {/* Pcs: from the invoices (not edited), black text on white */}
                 {checklistHead(
-                  [
-                    { label: `${label} Model` },
-                    { label: `${label} Pcs`, num: true, shaded: true },
-                    { label: "Qty Loaded", num: true },
-                  ],
+                  mergedTables
+                    ? [...leadCols, { label: `${label} Pcs`, num: true }, { label: "Box Qty", num: true }]
+                    : [
+                        { label: `${label} Model` },
+                        { label: `${label} Pcs`, num: true },
+                        { label: "Box Qty", num: true },
+                      ],
                   "Prepared by",
                   false,
                   false,
                   siteCheck,
                 )}
                 <tbody>
-                  {shownGroups(unitGroupsOf(cat)).flatMap((lorryGroup, groupIndex) => {
+                  {(() => {
                     // Preparing and Loading: one row per customer per model, each with its own Qty
                     // Loaded and its own Prepared / Checked by (different people may prepare and
-                    // check each customer's unit). A picked customer row: only theirs. Site Check:
-                    // one row per model, with the serials scanned on site below it.
-                    const perCustomer = !siteCheck;
-                    const slots: (StockTransaction | null)[] = perCustomer
-                      ? txs.filter(
-                          (tx) =>
-                            customerUnits(tx, cat, lorryGroup.model) > 0 && (!pickedCustomer || tx.reference === pickedCustomer.reference),
-                        )
-                      : [pickedCustomer ?? null];
-                    return slots.map((rowTx, slotIndex) => {
+                    // check each customer's unit). Every customer stays listed (merged table: a
+                    // picked customer is only highlighted). A customer's rows sit together, its
+                    // Slot, Customer and Agent merged down them (e.g. an R6 and an H2 inverter).
+                    // Site Check: one row per model, with the serials scanned on site below it.
+                    const groups = mergedTables ? unitGroupsOf(cat) : shownGroups(unitGroupsOf(cat));
+                    type UnitRow = { lorryGroup: PanelLoadGroup; groupIndex: number; rowTx: StockTransaction | null; slotIndex: number; slotsLen: number; leadSpan: number; custRows: number };
+                    const entries: UnitRow[] = mergedTables
+                      ? txs.flatMap((tx) => {
+                          const own = groups
+                            .map((lorryGroup, groupIndex) => ({ lorryGroup, groupIndex }))
+                            .filter(({ lorryGroup }) => customerUnits(tx, cat, lorryGroup.model) > 0);
+                          return own.map(({ lorryGroup, groupIndex }, i) => ({
+                            lorryGroup,
+                            groupIndex,
+                            rowTx: tx,
+                            slotIndex: 0,
+                            slotsLen: 1,
+                            leadSpan: i === 0 ? own.length : 0,
+                            custRows: own.length,
+                          }));
+                        })
+                      : groups.map((lorryGroup, groupIndex) => ({
+                          lorryGroup,
+                          groupIndex,
+                          rowTx: pickedCustomer ?? null,
+                          slotIndex: 0,
+                          slotsLen: 1,
+                          leadSpan: 0,
+                          custRows: 1,
+                        }));
+                    return entries.map(({ lorryGroup, groupIndex, rowTx, slotIndex, slotsLen, leadSpan, custRows }) => {
                     const view = rowTx ? customerUnitView(rowTx, cat, lorryGroup.model) : null;
                     const group = view ? view.group : lorryGroup;
                     const planKey = `${cat}|${group.model}`;
@@ -15846,7 +16369,28 @@ function StockOutLorryPage({
                       signoff[nameRow] ?? (ownNamesOnly ? "" : signoff[planKey] ?? signoff[cat] ?? lorryPackedBy[cat] ?? "");
                     return (
                       <Fragment key={`${group.model}|${rowTx?.reference ?? ""}`}>
-                      <tr>
+                      <tr {...(mergedTables && rowTx ? pickRowProps(rowTx, custRows > 1) : {})}>
+                        {mergedTables && rowTx ? (
+                          <>
+                            {leadSpan > 0 && leadCells(rowTx, leadSpan)}
+                            {/* This customer's units of the model (from the invoice), the model below */}
+                            <td className={styles.num} style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>
+                              {group.total}
+                              <span style={{ display: "block", fontSize: "11px", fontWeight: 600, color: "#000", whiteSpace: "nowrap" }}>
+                                {group.model}
+                              </span>
+                              {load.short > 0 && (
+                                <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b91c1c" }}>Short {load.short}</span>
+                              )}
+                              {load.spare > 0 && (
+                                <span style={{ display: "block", fontSize: "11px", fontWeight: 700, color: "#b45309" }}>
+                                  {load.spare} to return after install
+                                </span>
+                              )}
+                            </td>
+                          </>
+                        ) : (
+                          <>
                         <td>
                           <strong>{group.model}</strong>
                           {/* The customer this row is for (lorry view, one row per customer) */}
@@ -15865,7 +16409,9 @@ function StockOutLorryPage({
                             </span>
                           )}
                         </td>
-                        <td className={styles.num} style={{ verticalAlign: "middle", background: "#f1f5f9", fontWeight: 600 }}>{group.total}</td>
+                        <td className={styles.num} style={{ verticalAlign: "middle", color: "#000", fontWeight: 600 }}>{group.total}</td>
+                          </>
+                        )}
                         <td className={styles.num} style={{ verticalAlign: "middle" }}>
                           {rowEditable ? (
                             <input
@@ -15873,7 +16419,7 @@ function StockOutLorryPage({
                               min={0}
                               step={1}
                               inputMode="numeric"
-                              aria-label={`Qty loaded for ${group.model}`}
+                              aria-label={`Box qty for ${group.model}`}
                               // Not typed yet: empty (Preparing fills nothing in).
                               value={unitPlan[qtyKey] ?? legacyQty ?? (loadSuggest ? String(load.loaded) : "")}
                               placeholder="—"
@@ -15937,11 +16483,11 @@ function StockOutLorryPage({
                           : checkedCell(nameRow, `the ${group.model}`, rowTx ? planKey : undefined, ownNamesOnly)}
                         {siteCheck && <td />}
                       </tr>
-                      {siteCheck && slotIndex === slots.length - 1 && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
+                      {siteCheck && slotIndex === slotsLen - 1 && siteSerialRows(cat, group.model, serials, 3, groupIndex === 0)}
                       </Fragment>
                     );
                     });
-                  })}
+                  })()}
                 </tbody>
               </table>
             </div>
@@ -16144,12 +16690,16 @@ function StockOutLorryPage({
 
       {/* Mounting Structure card: the job page's Mounting Structure table, for the whole lorry */}
       {itemPick === "mounting" && txs.length > 0 && (
-        <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-          <h2 className={styles.inspectCardTitle}>Mounting Structure for {qtyFor ? qtyForName : "this lorry"}</h2>
-          {!qtyFor ? (
+        <div className={mergedTables ? styles.mergedBlock : styles.scannerCard} style={{ marginBottom: "14px" }}>
+          <h2 className={styles.inspectCardTitle}>Mounting Structure for {qtyFor && !mergedTables ? qtyForName : "this lorry"}</h2>
+          {/* Merged table (Preparing / Loading): the customer rows stay; a picked one's own table
+              opens below them */}
+          {(!qtyFor || mergedTables) && (
             // No customer row picked: each customer's boxes per item. Tap a row to enter its parts.
             <div className={styles.mountPanel}>
-              <p className={styles.itemDesc}>Tap a customer row above to enter their mounting structure.</p>
+              <p className={styles.itemDesc}>
+                {mergedTables ? "Tap a customer row to enter their mounting structure, in a pop-up." : "Tap a customer row above to enter their mounting structure."}
+              </p>
               {(() => {
                 const rows = mountTableRows();
                 if (rows.length === 0) return <p className={styles.note}>No customer on this lorry has mounting structure.</p>;
@@ -16157,7 +16707,9 @@ function StockOutLorryPage({
                   <div className={styles.tableWrap}>
                     <table className={`${styles.detailTable} ${styles.lorryTable}`}>
                       {checklistHead(
-                        [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
+                        mergedTables
+                          ? [...leadCols, { label: "Item" }, { label: "Box Qty", num: true }]
+                          : [{ label: "Index", num: true }, { label: "Customer" }, { label: "Item" }, { label: "Box Qty", num: true }],
                         "Packed by",
                         true,
                       )}
@@ -16168,13 +16720,15 @@ function StockOutLorryPage({
                           const span = rows.filter((row) => row.tx.reference === tx.reference).length;
                           const number = new Set(rows.slice(0, i + 1).map((row) => row.tx.reference)).size;
                           return (
-                            <tr key={`${tx.reference}-${mt.key}`}>
-                              {first && (
+                            <tr key={`${tx.reference}-${mt.key}`} {...(mergedTables ? pickRowProps(tx, span > 1) : {})}>
+                              {/* Merged table: the customer's Slot, Customer and Agent, merged down its rows */}
+                              {mergedTables && first && leadCells(tx, span)}
+                              {!mergedTables && first && (
                                 <td className={styles.num} rowSpan={span} style={{ verticalAlign: "middle" }}>
                                   {number}
                                 </td>
                               )}
-                              {first && (
+                              {!mergedTables && first && (
                                 <td rowSpan={span} style={{ verticalAlign: "middle" }}>
                                   {tx.schedule?.customerName ?? tx.party}
                                 </td>
@@ -16208,13 +16762,10 @@ function StockOutLorryPage({
                 );
               })()}
             </div>
-          ) : (
+          )}
+          {/* Merged table (Preparing / Loading): the picked customer's own table in a pop-up */}
+          {qtyFor && popupIf(mergedTables, `Mounting Structure for ${qtyForName}`, (
           <div className={styles.mountPanel}>
-            <p className={styles.itemDesc}>
-              Count the runs of panels on the PV drawings (a run is a column or row of panels sharing one pair of rails).
-              Hover over (or tap) a Qty box to see the suggested quantity in grey, and press Enter to use it.
-              Suggestions come from the staff&apos;s MIBET record; the warehouse confirms each quantity.
-            </p>
             <div className={styles.mountForm}>
               <label className={styles.bankingFieldLabel}>
                 System
@@ -16254,7 +16805,7 @@ function StockOutLorryPage({
                   </select>
                 </label>
               )}
-              <label className={styles.bankingFieldLabel}>
+              <label className={`${styles.bankingFieldLabel} ${styles.mountRunsField}`}>
                 Runs of panels (each on its own pair of rails)
                 <input
                   type="number"
@@ -16398,21 +16949,27 @@ function StockOutLorryPage({
                 true,
               )}
           </div>
-          )}
+          ))}
         </div>
       )}
 
       {/* Electrical Item card: the job page's electrical table, for the whole lorry */}
       {itemPick === "electrical" && txs.length > 0 && (
-        <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-          <h2 className={styles.inspectCardTitle}>Electrical Item for {qtyFor ? qtyForName : "this lorry"}</h2>
-          {!qtyFor ? (
+        <div className={mergedTables ? styles.mergedBlock : styles.scannerCard} style={{ marginBottom: "14px" }}>
+          <h2 className={styles.inspectCardTitle}>Electrical Item for {qtyFor && !mergedTables ? qtyForName : "this lorry"}</h2>
+          {/* Merged table (Preparing / Loading): the customer rows stay; a picked one's own table
+              opens below them */}
+          {(!qtyFor || mergedTables) && (
             // No customer row picked: each customer's boxes per group. Tap a row to enter items.
             <div className={styles.mountPanel}>
-              <p className={styles.itemDesc}>Tap a customer row above to enter their electrical items.</p>
+              <p className={styles.itemDesc}>
+                {mergedTables ? "Tap a customer row to enter their electrical items, in a pop-up." : "Tap a customer row above to enter their electrical items."}
+              </p>
               {groupBoxSummary(ELECTRICAL_GROUPS, false)}
             </div>
-          ) : (
+          )}
+          {/* Merged table (Preparing / Loading): the picked customer's own table in a pop-up */}
+          {qtyFor && popupIf(mergedTables, `Electrical Item for ${qtyForName}`, (
           <div className={styles.mountPanel}>
             <p className={styles.itemDesc}>Enter the quantity of each electrical item loaded for this lorry.</p>
             <div className={styles.txFilterPills} role="tablist" aria-label="Electrical group" style={{ marginBottom: "10px" }}>
@@ -16499,22 +17056,28 @@ function StockOutLorryPage({
             {/* Who prepared this customer's electrical items (the group shown): their own names only */}
             {signoffPair(customerRowKey("electrical", qtyFor.reference, elecGroup), "Prepared by", packedNameOf("electrical", qtyFor.reference, elecGroup), "electrical", true)}
           </div>
-          )}
+          ))}
         </div>
       )}
 
       {/* Special Material card (commercial customers only): the job page's special material
           table, for the whole lorry */}
       {itemPick === "commercial" && txs.length > 0 && (
-        <div className={styles.scannerCard} style={{ marginBottom: "14px" }}>
-          <h2 className={styles.inspectCardTitle}>Special Material for {qtyFor ? qtyForName : "this lorry"}</h2>
-          {!qtyFor ? (
+        <div className={mergedTables ? styles.mergedBlock : styles.scannerCard} style={{ marginBottom: "14px" }}>
+          <h2 className={styles.inspectCardTitle}>Special Material for {qtyFor && !mergedTables ? qtyForName : "this lorry"}</h2>
+          {/* Merged table (Preparing / Loading): the customer rows stay; a picked one's own table
+              opens below them */}
+          {(!qtyFor || mergedTables) && (
             // No customer row picked: each customer's boxes per group. Tap a row to enter items.
             <div className={styles.mountPanel}>
-              <p className={styles.itemDesc}>Tap a customer row above to enter their special material.</p>
+              <p className={styles.itemDesc}>
+                {mergedTables ? "Tap a customer row to enter their special material, in a pop-up." : "Tap a customer row above to enter their special material."}
+              </p>
               {groupBoxSummary(COMMERCIAL_GROUPS, true)}
             </div>
-          ) : (
+          )}
+          {/* Merged table (Preparing / Loading): the picked customer's own table in a pop-up */}
+          {qtyFor && popupIf(mergedTables, `Special Material for ${qtyForName}`, (
           <div className={styles.mountPanel}>
             <p className={styles.itemDesc}>Commercial jobs: enter the quantity of each special material loaded for this lorry.</p>
             <div className={styles.txFilterPills} role="tablist" aria-label="Special material group" style={{ marginBottom: "10px" }}>
@@ -16591,7 +17154,7 @@ function StockOutLorryPage({
             {/* Who prepared this customer's special material (the group shown): their own names only */}
             {signoffPair(customerRowKey("commercial", qtyFor.reference, commGroup), "Prepared by", packedNameOf("commercial", qtyFor.reference, commGroup), "commercial", true)}
           </div>
-          )}
+          ))}
         </div>
       )}
 
@@ -16608,7 +17171,8 @@ function StockOutLorryPage({
       {txs.length > 0 && (
         <div className={styles.lorrySubmitRow}>
           {!allVerified && !allScanned && (
-            <span className={styles.note} style={{ margin: 0 }}>
+            // Yellow, as the picked card's outline (#bf9000)
+            <span className={styles.note} style={{ margin: 0, color: "#bf9000" }}>
               Still to check: {missing.join(", ")}.
             </span>
           )}

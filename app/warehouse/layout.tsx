@@ -24,8 +24,13 @@ export const metadata: Metadata = {
   },
 };
 
+// maximumScale 1: on a phone, tapping a box (Phone number, Qty, Prepared by, ...) does not zoom
+// the page in. The boxes use small text, which makes iPhone Safari zoom on every tap otherwise.
 export const viewport: Viewport = {
   themeColor: "#bf9000",
+  width: "device-width",
+  initialScale: 1,
+  maximumScale: 1,
 };
 
 export default function WarehouseLayout({ children }: { children: React.ReactNode }) {
