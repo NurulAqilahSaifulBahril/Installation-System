@@ -37,6 +37,7 @@ import {
   isJobReschedule,
 } from "@/app/components/DepositScheduleTable";
 import { formatPanelDisplay } from "@/lib/panel-utils";
+import { pendingItemsFor, type PendingRun } from "@/lib/pending-items";
 import {
   useInstallationQueue,
   type QueuePosition,
@@ -241,6 +242,13 @@ function stockAllows(candidate: Candidate, date: string, slot: Slot) {
   return slot === "pm" ? candidate.stockDate <= date : candidate.stockDate < date;
 }
 
+function shortDay(iso: string) {
+  const d = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleDateString("en-MY", { day: "numeric", month: "short", year: "numeric" });
+}
+
 type DropMove = "queue" | "day" | "hold";
 type Panel =
   | { kind: "drop"; jobId: string; ref: SlotRef }
@@ -387,7 +395,11 @@ export default function ReadyToInstallSchedule({
   onSaveJob,
   teams,
   searchQuery = "",
+  deliveryRuns,
 }: {
+  // The Delivery Schedule's runs: a returning customer's earlier trips say
+  // which of their panel / inverter / battery are already installed.
+  deliveryRuns?: PendingRun[];
   readyJobs: InstallationJob[];
   jobById: Map<string, InstallationJob>;
   groups: ScheduleGroup[];
@@ -643,8 +655,26 @@ export default function ReadyToInstallSchedule({
     setPanelDraft((prev) => ({ ...prev, [jobId]: value }));
   }
 
-  function handlePanelBlur(job: InstallationJob) {
+  // A returning customer's Panel / Inverter text belongs to this proposal, not
+  // to the job: saving it on the job would overwrite the invoice's own values.
+  function saveVisitItem(jobId: string, kind: "panel" | "inverter", text: string) {
+    onChangeDraft({
+      ...scheduleDraft,
+      visitItems: {
+        ...scheduleDraft.visitItems,
+        [jobId]: { ...scheduleDraft.visitItems?.[jobId], [kind]: text },
+      },
+    });
+  }
+
+  function handlePanelBlur(job: InstallationJob, returning?: { shown: string }) {
     const draftVal = panelDraft[job.id];
+    if (returning) {
+      if (draftVal !== undefined && draftVal !== returning.shown) {
+        saveVisitItem(job.id, "panel", draftVal);
+      }
+      return;
+    }
     if (draftVal !== undefined && draftVal !== job.powerOutput) {
       onSaveJob?.({ ...job, powerOutput: draftVal });
     }
@@ -654,11 +684,42 @@ export default function ReadyToInstallSchedule({
     setInverterDraft((prev) => ({ ...prev, [jobId]: value }));
   }
 
-  function handleInverterBlur(job: InstallationJob) {
+  function handleInverterBlur(job: InstallationJob, returning?: { shown: string }) {
     const draftVal = inverterDraft[job.id];
+    if (returning) {
+      if (draftVal !== undefined && draftVal !== returning.shown) {
+        saveVisitItem(job.id, "inverter", draftVal);
+      }
+      return;
+    }
     if (draftVal !== undefined && draftVal !== job.inverterBattery) {
       onSaveJob?.({ ...job, inverterBattery: draftVal });
     }
+  }
+
+  // Whether a proposed customer has been installed before `date`, and if the
+  // Delivery Schedule recorded what that visit carried, what is still pending.
+  // null = a new customer. `pending: null` = an earlier Arranged Installation
+  // exists but nothing says which items it covered, so nothing is hidden.
+  function returningVisit(job: InstallationJob, date: string) {
+    const before = date < todayIso ? date : todayIso;
+    const pending = pendingItemsFor(
+      job.id,
+      {
+        panel: panelText(job),
+        inverter: inverterText(job),
+        battery: job.battery && job.battery !== "Not available" ? job.battery : "",
+      },
+      deliveryRuns ?? [],
+      { by: "install", before },
+    );
+    if (pending) return { pending, date: pending.previousDate };
+    let earlier = "";
+    groups.forEach((group) => {
+      const day = (group.installationDate || "").slice(0, 10);
+      if (day && day < before && day > earlier && group.jobIds.includes(job.id)) earlier = day;
+    });
+    return earlier ? { pending: null, date: earlier } : null;
   }
 
   function handleRemarkChange(jobId: string, value: string) {
@@ -763,10 +824,13 @@ export default function ReadyToInstallSchedule({
   }
 
   function withoutJob(next: ScheduleDraft, jobId: string): ScheduleDraft {
+    const visitItems = { ...next.visitItems };
+    delete visitItems[jobId];
     return {
       ...next,
       placements: next.placements.filter((placement) => placement.jobId !== jobId),
       removals: next.removals.filter((removal) => removal.jobId !== jobId),
+      visitItems,
     };
   }
 
@@ -2122,6 +2186,18 @@ export default function ReadyToInstallSchedule({
                     }
                     const candidate = candidateById.get(job.id);
                     const isBooked = entry.source === "booked";
+                    // A proposed customer who has been installed before gets only
+                    // the items still pending; a new one keeps the whole invoice.
+                    // Rows already booked in Arranged Installation are left alone.
+                    const visit = isBooked ? null : returningVisit(job, day.date);
+                    const visitOverride = visit ? scheduleDraft.visitItems?.[job.id] : undefined;
+                    const panelShown = visit?.pending
+                      ? visitOverride?.panel ?? visit.pending.panel
+                      : panelText(job);
+                    const inverterShown = visit?.pending
+                      ? visitOverride?.inverter ??
+                        (visit.pending.inverter || visit.pending.battery)
+                      : inverterText(job);
                     const dropHere = panel?.kind === "drop" && panel.jobId === job.id ? panel : null;
                     const focused = focusJobId === job.id;
                     return (
@@ -2270,20 +2346,42 @@ export default function ReadyToInstallSchedule({
                             <textarea
                               className="rti-cell-textarea"
                               rows={2}
-                              value={panelDraft[job.id] ?? panelText(job)}
+                              value={panelDraft[job.id] ?? panelShown}
                               aria-label={`Panel for ${displayName(job.customerName)}`}
                               onChange={(e) => handlePanelChange(job.id, e.target.value)}
-                              onBlur={() => handlePanelBlur(job)}
+                              onBlur={() =>
+                                handlePanelBlur(job, visit?.pending ? { shown: panelShown } : undefined)
+                              }
                             />
+                            {visit && (
+                              <span
+                                className="rti-muted"
+                                style={{ fontSize: "11px", display: "block" }}
+                                title={
+                                  visit.pending
+                                    ? "This customer was installed before, so only the items still pending are filled in. Edit the Panel or Inverter cell if that is wrong."
+                                    : "This customer has an earlier installation, but it does not record which items were installed. The invoice's items are shown; check them."
+                                }
+                              >
+                                {visit.pending
+                                  ? `Pending items only · installed ${shortDay(visit.date)}`
+                                  : `Installed before on ${shortDay(visit.date)} · check items`}
+                              </span>
+                            )}
                           </td>
                           <td className="rti-edit-cell">
                             <textarea
                               className="rti-cell-textarea"
                               rows={2}
-                              value={inverterDraft[job.id] ?? inverterText(job)}
+                              value={inverterDraft[job.id] ?? inverterShown}
                               aria-label={`Inverter for ${displayName(job.customerName)}`}
                               onChange={(e) => handleInverterChange(job.id, e.target.value)}
-                              onBlur={() => handleInverterBlur(job)}
+                              onBlur={() =>
+                                handleInverterBlur(
+                                  job,
+                                  visit?.pending ? { shown: inverterShown } : undefined,
+                                )
+                              }
                             />
                           </td>
                           <td>

@@ -135,7 +135,13 @@ export type ScheduleDraft = {
   // warning stops asking.
   rainProceedDays: string[];
   teamCrews?: Partial<Record<TeamNumber, TeamCrewAssignment>>;
+  // Panel / Inverter text typed on Propose to Install for a returning
+  // customer, by job id. Kept on the proposal rather than the job: the visit
+  // covers only what is still pending, and the job keeps the whole invoice.
+  visitItems?: Record<string, VisitItemOverride>;
 };
+
+export type VisitItemOverride = { panel?: string; inverter?: string };
 
 export const EMPTY_DRAFT: ScheduleDraft = {
   placements: [],
@@ -174,6 +180,7 @@ export function normalizeDraft(value: unknown): ScheduleDraft {
     rainHoldDays?: unknown;
     rainProceedDays?: unknown;
     teamCrews?: unknown;
+    visitItems?: unknown;
   };
   const placements = Array.isArray(raw.placements)
     ? raw.placements.filter(
@@ -231,6 +238,18 @@ export function normalizeDraft(value: unknown): ScheduleDraft {
     }
   }
 
+  const visitItems: Record<string, VisitItemOverride> = {};
+  if (raw.visitItems && typeof raw.visitItems === "object") {
+    for (const [jobId, item] of Object.entries(raw.visitItems as Record<string, unknown>)) {
+      if (!item || typeof item !== "object") continue;
+      const v = item as Record<string, unknown>;
+      visitItems[jobId] = {
+        ...(typeof v.panel === "string" ? { panel: v.panel } : {}),
+        ...(typeof v.inverter === "string" ? { inverter: v.inverter } : {}),
+      };
+    }
+  }
+
   return {
     placements,
     removals,
@@ -239,6 +258,7 @@ export function normalizeDraft(value: unknown): ScheduleDraft {
     rainHoldDays: dates(raw.rainHoldDays),
     rainProceedDays: dates(raw.rainProceedDays),
     teamCrews,
+    visitItems,
   };
 }
 

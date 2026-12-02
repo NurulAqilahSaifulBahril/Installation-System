@@ -110,6 +110,7 @@ import DepositScheduleTable, {
   isJobOM,
 } from "@/app/components/DepositScheduleTable";
 import { formatPanelDisplay } from "@/lib/panel-utils";
+import { pendingItemsFor } from "@/lib/pending-items";
 import ProjectTeamScheduleView from "@/app/components/ProjectTeamScheduleView";
 import ProjectSummaryView from "@/app/components/ProjectSummaryView";
 
@@ -268,6 +269,10 @@ type DeliveryRun = {
   weekLabel?: string;
   order?: number;
   isWarehouseTransfer?: boolean;
+  // Made here with "Create delivery run", not synced from the Google Sheet.
+  // Recorded because a returning customer's stop now carries its own items,
+  // so "has no stopItems" no longer tells a hand-made run from a synced one.
+  manual?: boolean;
 };
 
 type DeliveryStopItems = {
@@ -295,6 +300,10 @@ type DeliveryStopItems = {
   // Shown crossed out under the cell; never counted as stock to send.
   inverterStruck?: string;
   batteryStruck?: string;
+  // Set when the customer was added to a run here and already had an earlier
+  // trip: the items above are only what that trip left pending. Holds the
+  // earlier trip's delivery date, for the note under the customer's name.
+  pendingFrom?: string;
 };
 
 // The warehouses a delivery run can depart from, kept as their own list below
@@ -7979,6 +7988,7 @@ function InstallationGroupsView({
             onSaveJob={onSaveJob}
             teams={teams}
             searchQuery={customerQuery}
+            deliveryRuns={deliveryRuns}
           />
         </div>
       )}
@@ -10948,14 +10958,17 @@ function DeliveryRunCustomerSearch({
   currentJobIds,
   onSelectCustomer,
   onCancel,
+  compact,
 }: {
   jobs: InstallationJob[];
   currentJobIds: string[];
   onSelectCustomer: (jobId: string) => void;
   onCancel: () => void;
+  // Fits inside a table cell: no label, no cancel button, closed until typed in.
+  compact?: boolean;
 }) {
   const [query, setQuery] = useState("");
-  const [isOpen, setIsOpen] = useState(true);
+  const [isOpen, setIsOpen] = useState(!compact);
   const deferredQuery = useDeferredValue(query);
 
   const filtered = useMemo(() => {
@@ -10975,14 +10988,17 @@ function DeliveryRunCustomerSearch({
 
   return (
     <div style={{ position: "relative", display: "inline-flex", alignItems: "center", gap: "8px" }}>
-      <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--ink, #0f172a)" }}>
-        Search customer:
-      </span>
+      {!compact && (
+        <span style={{ fontSize: "11px", fontWeight: 600, color: "var(--ink, #0f172a)" }}>
+          Search customer:
+        </span>
+      )}
       <input
         type="text"
-        autoFocus
+        autoFocus={!compact}
+        aria-label="Customer"
         style={{
-          width: "290px",
+          width: compact ? "170px" : "290px",
           padding: "4px 8px",
           fontSize: "0.83rem",
           borderRadius: "4px",
@@ -10990,7 +11006,11 @@ function DeliveryRunCustomerSearch({
           background: "#ffffff",
           color: "#0f172a",
         }}
-        placeholder="Type customer name, invoice or city (e.g. Tan Kim Whui)…"
+        placeholder={
+          compact
+            ? "Type customer name…"
+            : "Type customer name, invoice or city (e.g. Tan Kim Whui)…"
+        }
         value={query}
         onFocus={() => setIsOpen(true)}
         onChange={(e) => {
@@ -10998,7 +11018,7 @@ function DeliveryRunCustomerSearch({
           setIsOpen(true);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && filtered.length > 0) {
+          if (e.key === "Enter" && query.trim() !== "" && filtered.length > 0) {
             onSelectCustomer(filtered[0].id);
             setQuery("");
             setIsOpen(false);
@@ -11008,19 +11028,22 @@ function DeliveryRunCustomerSearch({
           }
         }}
       />
-      <button
-        type="button"
-        className="icon-button"
-        title="Cancel"
-        onClick={() => {
-          setIsOpen(false);
-          onCancel();
-        }}
-      >
-        <X size={14} />
-      </button>
+      {!compact && (
+        <button
+          type="button"
+          className="icon-button"
+          title="Cancel"
+          onClick={() => {
+            setIsOpen(false);
+            onCancel();
+          }}
+        >
+          <X size={14} />
+        </button>
+      )}
 
-      {isOpen && (
+      {/* The list appears only once a name is typed, showing its matches. */}
+      {isOpen && query.trim() !== "" && (
         <>
           <div
             style={{ position: "fixed", inset: 0, zIndex: 999 }}
@@ -11030,18 +11053,18 @@ function DeliveryRunCustomerSearch({
             style={{
               position: "absolute",
               top: "calc(100% + 4px)",
-              left: "100px",
+              left: compact ? 0 : "100px",
               zIndex: 1000,
               width: "360px",
               maxHeight: "240px",
               overflowY: "auto",
               padding: "4px 0",
               margin: 0,
-              background: "#1e293b",
-              color: "#f8fafc",
-              border: "1px solid rgba(255,255,255,0.2)",
+              background: "#ffffff",
+              color: "#0f172a",
+              border: "1px solid #cbd5e1",
               borderRadius: "6px",
-              boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.6)",
+              boxShadow: "0 10px 25px -5px rgba(15, 23, 42, 0.25)",
               listStyle: "none",
             }}
           >
@@ -11060,7 +11083,7 @@ function DeliveryRunCustomerSearch({
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
-                    borderBottom: "1px solid rgba(255,255,255,0.06)",
+                    borderBottom: "1px solid #e2e8f0",
                   }}
                   onMouseDown={(e) => {
                     e.preventDefault();
@@ -11132,6 +11155,24 @@ function DeliveryPlanningView({
   const [etaFeedback, setEtaFeedback] = useState<Record<string, EtaFeedback>>({});
   const [pinnedWeekKeys, setPinnedWeekKeys] = useState<Set<string>>(new Set());
   const [activeAddRunId, setActiveAddRunId] = useState<string | null>(null);
+  // The row whose customer is being swapped for another, on a manual run.
+  const [swapStop, setSwapStop] = useState<{ runId: string; jobId: string } | null>(null);
+  // The run just made with the create button: shown first in the table,
+  // ahead of the usual week / date order. Kept in sessionStorage so a page
+  // reload (or a Fast Refresh full reload) doesn't drop it back into the middle.
+  const [newRunId, setNewRunIdState] = useState<string | null>(null);
+  useEffect(() => {
+    try {
+      const saved = window.sessionStorage.getItem("delivery-new-run-id");
+      if (saved) setNewRunIdState(saved);
+    } catch {}
+  }, []);
+  function setNewRunId(id: string) {
+    setNewRunIdState(id);
+    try {
+      window.sessionStorage.setItem("delivery-new-run-id", id);
+    } catch {}
+  }
 
   // While scrolling, the week bar, the Delivery PIC bar and the column header
   // stack at the top in that order. Each sticks below the ones above it, so the
@@ -11261,8 +11302,10 @@ function DeliveryPlanningView({
       installationGroupId: "",
       status: "pending_stock",
       jobIds: [],
+      manual: true,
     };
     onChange([nextRun, ...runs]);
+    setNewRunId(id);
   }
 
   async function calculateEtas(run: DeliveryRun) {
@@ -11389,6 +11432,49 @@ function DeliveryPlanningView({
 
   function updateRun(id: string, update: Partial<DeliveryRun>) {
     onChange(runs.map((run) => (run.id === id ? { ...run, ...update } : run)));
+  }
+
+  // A run made here rather than synced from the Google Sheet.
+  function isManualDeliveryRun(run: DeliveryRun) {
+    return run.manual ?? (!run.weekLabel && !run.stopItems);
+  }
+
+  // What changes on a run when a customer is added to it (or swapped in for
+  // `replacedJobId`). A new customer needs nothing: with no stop of their own
+  // the row shows the invoice's panel, inverter and battery. A customer who
+  // already has an earlier trip gets a stop holding only what is still pending.
+  function stopItemsPatch(
+    run: DeliveryRun,
+    jobId: string,
+    replacedJobId?: string,
+  ): Partial<DeliveryRun> {
+    const job = jobs.find((item) => item.id === jobId);
+    const pending = job
+      ? pendingItemsFor(
+          jobId,
+          {
+            panel: derivedPowerOutput(job),
+            inverter: inverterText(job),
+            battery: job.battery && job.battery !== "Not available" ? job.battery : "",
+          },
+          runs,
+          { by: "delivery", before: run.deliveryDate || undefined, excludeRunId: run.id },
+        )
+      : null;
+    const stopItems = { ...run.stopItems };
+    if (replacedJobId) delete stopItems[replacedJobId];
+    if (pending) {
+      stopItems[jobId] = {
+        panel: pending.panel,
+        inverter: pending.inverter,
+        battery: pending.battery,
+        pendingFrom: pending.previousDate,
+      };
+    } else {
+      delete stopItems[jobId];
+    }
+    if (!run.stopItems && Object.keys(stopItems).length === 0) return {};
+    return { stopItems, manual: isManualDeliveryRun(run) };
   }
 
   function stockTags(job: InstallationJob) {
@@ -11577,6 +11663,8 @@ function DeliveryPlanningView({
         return true;
       })
       .sort((a, b) => {
+        if (a.run.id === newRunId) return -1;
+        if (b.run.id === newRunId) return 1;
         const weekKeyA = a.run.weekLabel || (a.run.deliveryDate ? (weekBounds(a.run.deliveryDate)?.start ?? "") : "undated");
         const weekKeyB = b.run.weekLabel || (b.run.deliveryDate ? (weekBounds(b.run.deliveryDate)?.start ?? "") : "undated");
         const pinA = pinnedWeekKeys.has(weekKeyA) ? 0 : 1;
@@ -11601,6 +11689,7 @@ function DeliveryPlanningView({
     workCategoryFilter,
     pinnedJobIds,
     filterByWeek,
+    newRunId,
     activeDeliveryWeek,
     period,
     stopFiltered,
@@ -11719,9 +11808,14 @@ function DeliveryPlanningView({
                 {syncingSheet ? "Syncing Sheet…" : "Sync Google Sheet"}
               </button>
             )}
-            <button className="button primary create-delivery-run-btn" onClick={createRun}>
-              <Truck size={16} />
-              Create delivery run
+            <button
+              className="button primary create-delivery-run-btn"
+              onClick={createRun}
+              title="Create delivery run"
+              aria-label="Create delivery run"
+            >
+              <Plus size={14} strokeWidth={3} />
+              <Truck size={18} />
             </button>
           </div>
         </div>
@@ -11762,6 +11856,59 @@ function DeliveryPlanningView({
                   : "undated");
 
                 const isWarehouse = isWarehouseScheduleRun(run, runJobs);
+                // A run made here with the create button (not one synced from the
+                // Google Sheet) can have its date and customers edited in the table.
+                const isManualRun = isManualDeliveryRun(run);
+                const slotCell = (
+                          <td className="rti-date">
+                            <strong>
+                              {isManualRun ? (
+                                <input
+                                  type="date"
+                                  value={run.deliveryDate || ""}
+                                  title="Delivery date for this run"
+                                  aria-label="Delivery date for this run"
+                                  style={{
+                                    font: "inherit",
+                                    color: "inherit",
+                                    background: "transparent",
+                                    border: "1px dashed var(--line, #cbd5e1)",
+                                    borderRadius: "4px",
+                                    padding: "1px 3px",
+                                    maxWidth: "100%",
+                                  }}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    if (e.target.value)
+                                      updateRun(run.id, { deliveryDate: e.target.value });
+                                  }}
+                                />
+                              ) : run.deliveryDate ? (
+                                formatDateOnly(run.deliveryDate)
+                              ) : (
+                                "—"
+                              )}
+                            </strong>
+                            <div className="rti-slot-time-wrap">
+                              <Clock3 size={11} className="rti-slot-time-icon" />
+                              <input
+                                type="text"
+                                list="rti-slot-time-presets"
+                                className="rti-slot-time-input"
+                                defaultValue={run.departureTime || "09:00"}
+                                key={`run-departure-${run.id}-${run.departureTime}`}
+                                placeholder="09:00"
+                                title="Run departure time"
+                                onClick={(e) => e.stopPropagation()}
+                                onBlur={(e) =>
+                                  updateRun(run.id, {
+                                    departureTime: e.target.value,
+                                  })
+                                }
+                              />
+                            </div>
+                          </td>
+                );
                 const rawTeamNum = (() => {
                   const raw = `${run.deliveryTeam || ""} ${run.name || ""}`;
                   const m =
@@ -11992,7 +12139,7 @@ function DeliveryPlanningView({
                       <th>Remark</th>
                     </tr>
 
-                    {runJobs.length === 0 && (
+                    {runJobs.length === 0 && !isManualRun && (
                       <tr>
                         <td
                           colSpan={12}
@@ -12181,9 +12328,11 @@ function DeliveryPlanningView({
 
                       const schedulingTeamText = schedulingTeamParts.join(", ");
                       const isJobWarehouse = isWarehouse || isWarehouseScheduleJob(job);
+                      const isSwapping =
+                        swapStop?.runId === run.id && swapStop.jobId === job.id;
                       return (
+                        <Fragment key={`${run.id}-${job.id}-${stopIndex}`}>
                         <tr
-                          key={`${run.id}-${job.id}-${stopIndex}`}
                           className={[
                             "rti-row",
                             isJobWarehouse ? "is-warehouse-row" : "",
@@ -12199,31 +12348,7 @@ function DeliveryPlanningView({
                             .join(" ")}
                         >
                           {/* 1. Slot */}
-                          <td className="rti-date">
-                            <strong>
-                              {run.deliveryDate
-                                ? formatDateOnly(run.deliveryDate)
-                                : "—"}
-                            </strong>
-                            <div className="rti-slot-time-wrap">
-                              <Clock3 size={11} className="rti-slot-time-icon" />
-                              <input
-                                type="text"
-                                list="rti-slot-time-presets"
-                                className="rti-slot-time-input"
-                                defaultValue={run.departureTime || "09:00"}
-                                key={`run-departure-${run.id}-${run.departureTime}`}
-                                placeholder="09:00"
-                                title="Run departure time"
-                                onClick={(e) => e.stopPropagation()}
-                                onBlur={(e) =>
-                                  updateRun(run.id, {
-                                    departureTime: e.target.value,
-                                  })
-                                }
-                              />
-                            </div>
-                          </td>
+                          {slotCell}
 
                           {/* 2. Customer (Phone and Email on Hover) */}
                           <td>
@@ -12310,6 +12435,32 @@ function DeliveryPlanningView({
                                 <span className="rti-muted rti-invoice">
                                   {job.invoiceNumber}
                                 </span>
+                              )}
+                              {stopItem?.pendingFrom && (
+                                <span
+                                  className="rti-muted"
+                                  style={{ fontSize: "11px" }}
+                                  title="This customer already has an earlier delivery, so only the items still pending are filled in. Edit the Panel, Inverter or Battery cell if that is wrong."
+                                >
+                                  Pending items only · earlier delivery{" "}
+                                  {shortDate(stopItem.pendingFrom)}
+                                </span>
+                              )}
+                              {isManualRun && (
+                                <button
+                                  type="button"
+                                  className="rti-link"
+                                  style={{ fontSize: "11px", marginTop: "2px" }}
+                                  title="Change the customer on this row"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSwapStop(
+                                      isSwapping ? null : { runId: run.id, jobId: job.id },
+                                    );
+                                  }}
+                                >
+                                  {isSwapping ? "Cancel" : "Change"}
+                                </button>
                               )}
                             </div>
                           </td>
@@ -12579,10 +12730,63 @@ function DeliveryPlanningView({
                             </div>
                           </td>
                         </tr>
+                        {isSwapping && (
+                          <tr className="rti-add-stop-row">
+                            <td
+                              colSpan={12}
+                              style={{
+                                padding: "6px 12px",
+                                background: "var(--surface-soft, #f8fafc)",
+                                borderBottom: "1px solid var(--line, #e2e8f0)",
+                              }}
+                            >
+                              <DeliveryRunCustomerSearch
+                                jobs={jobs}
+                                currentJobIds={run.jobIds}
+                                onSelectCustomer={(selectedJobId) => {
+                                  updateRun(run.id, {
+                                    jobIds: run.jobIds.map((id) =>
+                                      id === job.id ? selectedJobId : id,
+                                    ),
+                                    ...stopItemsPatch(run, selectedJobId, job.id),
+                                  });
+                                  setSwapStop(null);
+                                }}
+                                onCancel={() => setSwapStop(null)}
+                              />
+                            </td>
+                          </tr>
+                        )}
+                        </Fragment>
                       );
                     })}
 
-                    {/* Add Customer row for this run */}
+                    {/* Add Customer row — only for a run that has no customers
+                        yet (a freshly created one); existing runs don't show it. */}
+                    {/* A manual run always ends with a blank row: set the slot and
+                        type a customer straight into the table. */}
+                    {isManualRun && (
+                      <tr className="rti-row">
+                        {slotCell}
+                        <td onClick={(e) => e.stopPropagation()}>
+                          <DeliveryRunCustomerSearch
+                            compact
+                            jobs={jobs}
+                            currentJobIds={run.jobIds}
+                            onSelectCustomer={(selectedJobId) => {
+                              updateRun(run.id, {
+                                jobIds: [...run.jobIds, selectedJobId],
+                                ...stopItemsPatch(run, selectedJobId),
+                              });
+                            }}
+                            onCancel={() => {}}
+                          />
+                        </td>
+                        <td colSpan={10} />
+                      </tr>
+                    )}
+                    {!isManualRun &&
+                      (run.jobIds.length === 0 || activeAddRunId === run.id) && (
                     <tr className={`rti-add-stop-row${isWarehouse ? " is-warehouse-add" : ""}`}>
                       <td
                         colSpan={12}
@@ -12618,6 +12822,7 @@ function DeliveryPlanningView({
                             onSelectCustomer={(selectedJobId) => {
                               updateRun(run.id, {
                                 jobIds: [...run.jobIds, selectedJobId],
+                                ...stopItemsPatch(run, selectedJobId),
                               });
                               setActiveAddRunId(null);
                             }}
@@ -12626,6 +12831,7 @@ function DeliveryPlanningView({
                         )}
                       </td>
                     </tr>
+                    )}
                   </Fragment>
                 );
               })}
