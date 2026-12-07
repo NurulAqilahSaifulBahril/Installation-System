@@ -1793,9 +1793,11 @@ def sync_schedule():
         # A slot cell can carry its lorry too ("Lorry 1 :" / "30/11/2026 Mon
         # @ 3pm" with a customer in col B) -- that is the run's first stop,
         # not a header row, or the whole run is lost.
+        # The date may be "30/11/2026" or "7 Dec 2026" (from Dec 2026 on);
+        # missing the named-month form dropped the 7-8 Dec lorry runs.
         slot_with_lorry = (
             'LORRY' in strA.upper()
-            and re.search(r'\d{1,2}/\d{1,2}', strA)
+            and re.search(r'\d{1,2}/\d{1,2}|\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b', strA, re.I)
             and strB and 'DRIVER' not in strB.upper()
         )
         if slot_with_lorry:
