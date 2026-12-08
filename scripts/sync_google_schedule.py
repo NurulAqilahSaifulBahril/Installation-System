@@ -1884,6 +1884,20 @@ def sync_schedule():
     delivery_job_updates = {}
     unmatched_stops = []
 
+    # Customer deliveries deleted on the dashboard's Delivery Schedule
+    # ("<delivery date>|<job id>"): skipped so a deleted run or customer does
+    # not come back with every sync. Read fresh, not from the state loaded at
+    # the start, so a delete made while this sync runs still counts.
+    deleted_rows = query_db(PG_OPS_URL, PG_OPS_DB, PG_OPS_TOKEN, """
+        SELECT state->'deletedDeliveryStops' AS deleted
+        FROM public.installation_ops_state WHERE id = 'default' LIMIT 1
+    """)
+    deleted_raw = deleted_rows[0].get('deleted') if deleted_rows else None
+    if isinstance(deleted_raw, str):
+        deleted_raw = json.loads(deleted_raw)
+    deleted_stops = set(deleted_raw or [])
+    skipped_deleted = 0
+
     for idx, r in enumerate(del_runs):
         matched_job_ids = []
         stop_items = {}
@@ -1920,6 +1934,9 @@ def sync_schedule():
                 matched_job = match_delivery_stop_fallback(name, c.get('phone') or '', ops_jobs)
             if matched_job:
                 jid = matched_job['id']
+                if f"{r['deliveryDate']}|{jid}" in deleted_stops:
+                    skipped_deleted += 1
+                    continue
                 matched_job_ids.append(jid)
                 # This trip's own Panel / Inverter / Battery cells, so a
                 # battery-only stop does not show the invoice's panels.
@@ -1990,6 +2007,7 @@ def sync_schedule():
             }
             delivery_runs_to_save.append(run_obj)
 
+    print(f"Deleted on the dashboard (skipped): {skipped_deleted}")
     print(f"Unmatched delivery stops (not shown): {len(unmatched_stops)}")
     for u in unmatched_stops:
         print(f"  - {u}")
@@ -1997,9 +2015,26 @@ def sync_schedule():
 
     # Save deliveryRuns into public.installation_ops_state
     print("Writing deliveryRuns to public.installation_ops_state...")
+    # Runs made on the dashboard (the + lorry button) are not in the sheet, so
+    # they are kept as they are now rather than wiped by the sheet's runs. A
+    # run is one of those when it says manual: true, or (older ones) when it
+    # has no sheet week label and no per-stop sheet items.
     query_db(PG_OPS_URL, PG_OPS_DB, PG_OPS_TOKEN, """
         UPDATE public.installation_ops_state
-        SET state = jsonb_set(state, '{deliveryRuns}', $1::jsonb),
+        SET state = jsonb_set(
+                state,
+                '{deliveryRuns}',
+                $1::jsonb || coalesce((
+                    SELECT jsonb_agg(r)
+                    FROM jsonb_array_elements(
+                        coalesce(state->'deliveryRuns', '[]'::jsonb)
+                    ) AS r
+                    WHERE r->'manual' = 'true'::jsonb
+                       OR (r->'manual' IS NULL
+                           AND coalesce(r->>'weekLabel', '') = ''
+                           AND r->'stopItems' IS NULL)
+                ), '[]'::jsonb)
+            ),
             updated_at = NOW()
         WHERE id = 'default'
     """, [json.dumps(delivery_runs_to_save)])

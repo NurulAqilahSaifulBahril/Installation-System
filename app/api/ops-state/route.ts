@@ -22,6 +22,7 @@ const ALLOWED_KEYS: (keyof OpsState)[] = [
   "frozenJobIds",
   "siteAssessments",
   "scheduleDraft",
+  "deletedDeliveryStops",
 ];
 
 function describe(error: unknown) {
@@ -83,6 +84,7 @@ const KEY_LABELS: Record<string, string> = {
   frozenJobIds: "frozen jobs",
   siteAssessments: "roof difficulty",
   scheduleDraft: "schedule draft",
+  deletedDeliveryStops: "deleted deliveries",
 };
 
 export async function PUT(request: Request) {

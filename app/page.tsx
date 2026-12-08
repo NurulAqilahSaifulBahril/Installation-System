@@ -2233,6 +2233,10 @@ type SharedOpsState = {
   // them; read through `?? {}`.
   siteAssessments?: Record<string, SiteAssessment>;
   scheduleDraft?: ScheduleDraft;
+  // Customer deliveries deleted from the Delivery Schedule, as
+  // "<delivery date>|<job id>". The Google Sheet sync skips these, so a run or
+  // customer deleted here does not come back at the next sync.
+  deletedDeliveryStops?: string[];
 };
 
 function readLocalJson<T>(key: string, fallback: T): T {
@@ -3498,6 +3502,8 @@ export default function DashboardPage() {
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [groups, setGroups] = useState<InstallationGroup[]>([]);
   const [deliveryRuns, setDeliveryRuns] = useState<DeliveryRun[]>([]);
+  // See SharedOpsState.deletedDeliveryStops.
+  const deletedDeliveryStopsRef = useRef<string[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [teamResources, setTeamResources] =
     useState<TeamResource[]>(defaultTeamResources);
@@ -3685,6 +3691,7 @@ export default function DashboardPage() {
       setTeamWeekAssignments(state.teamWeekAssignments);
       // Older saved states predate freezing, so it can be absent.
       setFrozenJobIds(new Set(state.frozenJobIds ?? []));
+      deletedDeliveryStopsRef.current = state.deletedDeliveryStops ?? [];
       setSiteAssessments(state.siteAssessments ?? {});
       setScheduleDraft(normalizeDraft(state.scheduleDraft));
       if ((state as any)?.lastScheduleSync) {
@@ -4610,6 +4617,16 @@ export default function DashboardPage() {
     persistOps({ groups: next });
   }
 
+  // Remembers deleted customer deliveries so the Google Sheet sync skips them.
+  function rememberDeletedDeliveryStops(keys: string[]) {
+    if (isReadOnlyRef.current || !keys.length) return;
+    const next = Array.from(
+      new Set([...deletedDeliveryStopsRef.current, ...keys]),
+    );
+    deletedDeliveryStopsRef.current = next;
+    persistOps({ deletedDeliveryStops: next });
+  }
+
   function saveDeliveryRuns(incoming: DeliveryRun[]) {
     if (isReadOnlyRef.current) { setNotice("View-only access: only admins can make changes."); return; }
     let next = incoming;
@@ -5345,6 +5362,7 @@ export default function DashboardPage() {
               warehouses={warehouses}
               onChangeWarehouses={saveWarehouses}
               onChange={saveDeliveryRuns}
+              onDeleteStops={rememberDeletedDeliveryStops}
               onUpdateJob={(job) => void saveJob(job)}
               pinnedJobIds={pinnedJobIds}
               onTogglePin={togglePinJob}
@@ -11119,6 +11137,7 @@ function DeliveryPlanningView({
   warehouses,
   onChangeWarehouses,
   onChange,
+  onDeleteStops,
   onUpdateJob,
   pinnedJobIds,
   onTogglePin,
@@ -11136,6 +11155,9 @@ function DeliveryPlanningView({
   warehouses: Warehouse[];
   onChangeWarehouses: (warehouses: Warehouse[]) => void;
   onChange: (runs: DeliveryRun[]) => void;
+  // Customer deliveries ("<date>|<job id>") deleted from a run synced from the
+  // Google Sheet, so the next sync does not bring them back.
+  onDeleteStops?: (keys: string[]) => void;
   onUpdateJob: (job: InstallationJob) => void;
   pinnedJobIds: Set<string>;
   onTogglePin: (id: string) => void;
@@ -11432,6 +11454,40 @@ function DeliveryPlanningView({
 
   function updateRun(id: string, update: Partial<DeliveryRun>) {
     onChange(runs.map((run) => (run.id === id ? { ...run, ...update } : run)));
+  }
+
+  // A run synced from the Google Sheet would come back at the next sync, so
+  // its deleted customer deliveries are remembered for the sync to skip.
+  function rememberSheetStops(run: DeliveryRun, jobIds: string[]) {
+    if (isManualDeliveryRun(run) || !run.deliveryDate) return;
+    onDeleteStops?.(jobIds.map((jobId) => `${run.deliveryDate}|${jobId}`));
+  }
+
+  function deleteRun(run: DeliveryRun, customerCount: number) {
+    const label = [
+      formatDateOnly(run.deliveryDate),
+      run.deliveryTeam || run.name,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const message =
+      `Delete this delivery run${label ? ` (${label})` : ""}` +
+      (customerCount
+        ? ` and its ${customerCount} customer${customerCount === 1 ? "" : "s"}?`
+        : "?") +
+      (isManualDeliveryRun(run)
+        ? ""
+        : "\n\nIt came from the Google Sheet; the sheet sync will not bring it back.");
+    if (!window.confirm(message)) return;
+    rememberSheetStops(run, run.jobIds);
+    onChange(runs.filter((item) => item.id !== run.id));
+  }
+
+  function removeStop(run: DeliveryRun, jobId: string, stopIndex: number) {
+    rememberSheetStops(run, [jobId]);
+    updateRun(run.id, {
+      jobIds: run.jobIds.filter((_, idx) => idx !== stopIndex),
+    });
   }
 
   // A run made here rather than synced from the Google Sheet.
@@ -11974,6 +12030,21 @@ function DeliveryPlanningView({
                     >
                       <th colSpan={12} scope="colgroup">
                         <div className="rti-team-header-main">
+                          {/* Delete: first in the header so it is always in view,
+                              on every run (made here or synced from the sheet). */}
+                          <button
+                            type="button"
+                            className="rti-run-delete-btn"
+                            title="Delete delivery run"
+                            aria-label={`Delete delivery run ${formatDateOnly(run.deliveryDate) || ""}`.trim()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteRun(run, runJobs.length);
+                            }}
+                          >
+                            <Trash2 size={14} />
+                            <span>Delete</span>
+                          </button>
                           <div className="rti-crew-grid">
                             <div className="rti-crew-col">
                               <label
@@ -12084,29 +12155,6 @@ function DeliveryPlanningView({
                               )}{" "}
                               PCS
                             </div>
-                            <button
-                              type="button"
-                              className="icon-button rti-run-delete-btn"
-                              title="Delete delivery run"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (
-                                  window.confirm(
-                                    `Delete delivery run "${
-                                      run.name ||
-                                      run.deliveryTeam ||
-                                      "unnamed"
-                                    }"?`,
-                                  )
-                                ) {
-                                  onChange(
-                                    runs.filter((item) => item.id !== run.id),
-                                  );
-                                }
-                              }}
-                            >
-                              <Trash2 size={14} />
-                            </button>
                           </div>
                         </div>
                         {feedback?.message && (
@@ -12462,6 +12510,23 @@ function DeliveryPlanningView({
                                   {isSwapping ? "Cancel" : "Change"}
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                className="rti-link rti-stop-remove-link"
+                                style={{ fontSize: "11px", marginTop: "2px" }}
+                                title="Remove customer from this delivery run"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (
+                                    window.confirm(
+                                      `Remove ${displayName(job.customerName)} from this delivery run?`,
+                                    )
+                                  )
+                                    removeStop(run, job.id, stopIndex);
+                                }}
+                              >
+                                Remove
+                              </button>
                             </div>
                           </td>
 
@@ -12713,20 +12778,6 @@ function DeliveryPlanningView({
                                   job.customerName,
                                 )}`}
                               />
-                              <button
-                                type="button"
-                                className="rti-stop-remove-btn"
-                                title="Remove customer from this delivery run"
-                                onClick={() => {
-                                  updateRun(run.id, {
-                                    jobIds: run.jobIds.filter(
-                                      (_, idx) => idx !== stopIndex,
-                                    ),
-                                  });
-                                }}
-                              >
-                                <X size={12} />
-                              </button>
                             </div>
                           </td>
                         </tr>

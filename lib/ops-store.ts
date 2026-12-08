@@ -21,6 +21,9 @@ export type OpsState = {
   // by hand on top of the automatic suggestion. The client owns and replaces
   // the whole object, like the lists above.
   scheduleDraft: Record<string, unknown>;
+  // Customer deliveries deleted from the Delivery Schedule ("<date>|<job id>").
+  // The Google Sheet sync skips them so they do not come back.
+  deletedDeliveryStops: string[];
 };
 
 export const EMPTY_OPS_STATE: OpsState = {
@@ -33,6 +36,7 @@ export const EMPTY_OPS_STATE: OpsState = {
   frozenJobIds: [],
   siteAssessments: {},
   scheduleDraft: {},
+  deletedDeliveryStops: [],
 };
 
 const STATE_ROW_ID = 'default';

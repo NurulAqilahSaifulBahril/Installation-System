@@ -3120,12 +3120,36 @@ tr.needs-reschedule-date.selected td {
 }
 
 .delivery-schedule-table tbody tr.schedule-band.delivery-run-band .rti-run-delete-btn {
-  color: rgba(255, 255, 255, 0.85) !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.55) !important;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.18) !important;
+  color: #ffffff !important;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .delivery-schedule-table tbody tr.schedule-band.delivery-run-band .rti-run-delete-btn:hover {
   color: #ffffff !important;
-  background: rgba(0, 0, 0, 0.25) !important;
+  background: #b91c1c !important;
+  border-color: #ffffff !important;
+}
+
+.delivery-schedule-table .rti-stop-remove-link {
+  color: #b91c1c !important;
+}
+
+/* Warehouse-transfer runs have a light band: dark text on the Delete button. */
+.delivery-schedule-table tbody tr.schedule-band.delivery-run-band.is-warehouse-main .rti-run-delete-btn {
+  color: #713f12 !important;
+  border-color: rgba(113, 63, 18, 0.5) !important;
+  background: rgba(255, 255, 255, 0.45) !important;
 }
 :root[data-theme="dark"] .delivery-schedule-table .rti-crew-input.rti-crew-input-borderless:hover {
   background: rgba(255, 255, 255, 0.08) !important;
