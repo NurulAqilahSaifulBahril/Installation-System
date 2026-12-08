@@ -5,7 +5,7 @@ import json
 import zipfile
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta
 
 sys.stdout.reconfigure(encoding='utf-8')
 
@@ -1399,6 +1399,33 @@ def sync_schedule():
         g for g in existing_groups
         if not g.get('id', '').startswith('arr-') and not g.get('id', '').startswith('grp-')
     ]
+
+    # Bookings the dashboard made itself from Propose to Install ("auto-<date>-t<team>")
+    # run alongside the sheet: when the sheet now lists one of their customers in
+    # the same week, the sheet's booking wins and the customer comes off the
+    # app's one (an emptied app booking is dropped), so no one shows twice.
+    def week_monday(iso_date):
+        d = datetime.strptime(iso_date[:10], '%Y-%m-%d')
+        return (d - timedelta(days=d.weekday())).strftime('%Y-%m-%d')
+
+    sheet_job_weeks = set(
+        (p['jobId'], week_monday(p['slot']['isoDate']))
+        for p in parsed_items
+        if p.get('jobId') and p.get('slot', {}).get('isoDate')
+    )
+    trimmed_auto = 0
+    pruned_groups = []
+    for g in kept_groups:
+        if g.get('id', '').startswith('auto-') and g.get('installationDate'):
+            week = week_monday(g['installationDate'])
+            keep_ids = [j for j in g.get('jobIds', []) if (j, week) not in sheet_job_weeks]
+            trimmed_auto += len(g.get('jobIds', [])) - len(keep_ids)
+            if not keep_ids:
+                continue
+            g = {**g, 'jobIds': keep_ids}
+        pruned_groups.append(g)
+    kept_groups = pruned_groups
+    print(f"App bookings now on the sheet (taken off the app's booking): {trimmed_auto}")
 
     new_groups = []
     used_group_ids = set(kept.get('id') for kept in kept_groups)

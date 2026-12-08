@@ -3141,6 +3141,13 @@ tr.needs-reschedule-date.selected td {
   border-color: #ffffff !important;
 }
 
+.delivery-schedule-table .rti-delivery-date-warning {
+  margin-top: 3px;
+  color: #b91c1c;
+  font-size: 11px;
+  font-weight: 700;
+}
+
 .delivery-schedule-table .rti-stop-remove-link {
   color: #b91c1c !important;
 }
@@ -7053,6 +7060,24 @@ tbody tr:nth-child(2) .rti-customer-popover::after,
   color: #93c5fd;
 }
 
+/* Propose to Install: rain shown as an icon only; details on hover */
+.rti-rain-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  cursor: help;
+  color: #0369a1;
+}
+
+.rti-rain-icon.is-held {
+  color: #1d4ed8;
+}
+
+:root[data-theme="dark"] .rti-rain-icon {
+  color: #7dd3fc;
+}
+
 /* Rain badge box on Propose to Install slots */
 .rti-slot-rain {
   display: inline-flex;
@@ -10049,4 +10074,33 @@ tr.schedule-band.rti-team-warehouse .rti-total-pcs-tag {
   height: 100vh;
   min-height: 0;
   background: transparent;
+}
+
+/* Arranged Installation: search box in the Customer cell */
+.rti-customer-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rti-customer-change {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted, #64748b);
+  cursor: pointer;
+  opacity: 0;
+}
+.rti-customer-wrap:hover .rti-customer-change,
+.rti-customer-change:focus-visible {
+  opacity: 1;
+}
+
+/* Customer search dropdowns: still scroll with the wheel, no scroll bar */
+.customer-search-list {
+  scrollbar-width: none;
+}
+.customer-search-list::-webkit-scrollbar {
+  display: none;
 }

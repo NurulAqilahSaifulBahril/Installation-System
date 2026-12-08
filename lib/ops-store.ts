@@ -24,6 +24,10 @@ export type OpsState = {
   // Customer deliveries deleted from the Delivery Schedule ("<date>|<job id>").
   // The Google Sheet sync skips them so they do not come back.
   deletedDeliveryStops: string[];
+  // Delivery runs drafted on Propose Delivery. Kept apart from deliveryRuns so
+  // they stay off Arranged Delivery, Stock Out and the calendar, and the
+  // Google Sheet sync never touches them. The client owns the whole list.
+  proposedDeliveryRuns: unknown[];
 };
 
 export const EMPTY_OPS_STATE: OpsState = {
@@ -37,6 +41,7 @@ export const EMPTY_OPS_STATE: OpsState = {
   siteAssessments: {},
   scheduleDraft: {},
   deletedDeliveryStops: [],
+  proposedDeliveryRuns: [],
 };
 
 const STATE_ROW_ID = 'default';

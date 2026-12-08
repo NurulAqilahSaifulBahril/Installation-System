@@ -87,6 +87,11 @@ import {
 import { buildCalendarDayDetails } from "@/lib/calendar-day-details";
 import { malaysiaToday } from "@/lib/dates";
 import {
+  planDeliveryRuns,
+  postcodeIn,
+  type ProposeStop,
+} from "@/lib/delivery-propose";
+import {
   addDays,
   confirmedInstallationDate,
   hasPlannedDate,
@@ -273,6 +278,10 @@ type DeliveryRun = {
   // Recorded because a returning customer's stop now carries its own items,
   // so "has no stopItems" no longer tells a hand-made run from a synced one.
   manual?: boolean;
+  // Propose Delivery's run for a week, filled automatically from Arranged
+  // Installation: the Monday of that week. It moves to Arranged Delivery once
+  // that week is the current week.
+  autoWeek?: string;
 };
 
 type DeliveryStopItems = {
@@ -304,6 +313,9 @@ type DeliveryStopItems = {
   // trip: the items above are only what that trip left pending. Holds the
   // earlier trip's delivery date, for the note under the customer's name.
   pendingFrom?: string;
+  // This stop's delivery address when edited on Propose Delivery (a proposed
+  // run keeps its own edits instead of changing the customer's job).
+  address?: string;
 };
 
 // The warehouses a delivery run can depart from, kept as their own list below
@@ -1392,6 +1404,66 @@ function crewBandLabel(group: InstallationGroup): string {
     .join("  ·  ");
 }
 
+// "2026-12-14" plus `days` days, as a date string (local calendar, like weekBounds).
+function addDaysIso(dateStr: string, days: number): string {
+  const date = new Date(`${dateStr}T00:00:00`);
+  date.setDate(date.getDate() + days);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(
+    date.getDate(),
+  ).padStart(2, "0")}`;
+}
+
+// The Monday of the week after today's (the week Propose Delivery plans).
+function nextWeekStart(todayIso: string): string {
+  const start = weekBounds(todayIso)?.start;
+  return start ? addDaysIso(start, 7) : "";
+}
+
+// Who is on Propose to Install for a week, as that page lists them: dates
+// placed on it, plus customers with status Propose and a preferred date in the
+// week who are not placed elsewhere, not booked in any Arranged Installation
+// booking and not taken out of that week. Sorted by installation date.
+function proposedInstallsInWeek(
+  week: string,
+  draft: ScheduleDraft,
+  jobs: InstallationJob[],
+  groups: InstallationGroup[],
+): { jobId: string; date: string }[] {
+  const jobById = new Map(jobs.map((job) => [job.id, job]));
+  const booked = new Set(groups.flatMap((group) => group.jobIds));
+  const removed = new Set(draft.removals.map((r) => `${r.jobId}|${r.weekStart}`));
+  const placedIds = new Set(draft.placements.map((p) => p.jobId));
+  const result: { jobId: string; date: string }[] = [];
+  const seen = new Set<string>();
+  for (const placement of draft.placements) {
+    if (placement.weekStart !== week || seen.has(placement.jobId)) continue;
+    const job = jobById.get(placement.jobId);
+    if (!job || job.customerAvailabilityStatus === "complete") continue;
+    seen.add(placement.jobId);
+    result.push({ jobId: placement.jobId, date: placement.date });
+  }
+  for (const job of jobs) {
+    if (job.customerAvailabilityStatus !== "propose") continue;
+    if (seen.has(job.id) || placedIds.has(job.id) || booked.has(job.id)) continue;
+    const date = (
+      job.secondPreferredInstallationDate ||
+      job.preferredInstallationDate ||
+      ""
+    ).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    if (weekBounds(date)?.start !== week || removed.has(`${job.id}|${week}`)) continue;
+    seen.add(job.id);
+    result.push({ jobId: job.id, date });
+  }
+  return result.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Removed from Propose Delivery by hand: "propose:<week Monday>|<job id>", kept
+// in deletedDeliveryStops (the sheet sync only matches "<date>|<job id>").
+function proposeDismissKey(week: string, jobId: string) {
+  return `propose:${week}|${jobId}`;
+}
+
 function weekBounds(dateStr: string): { start: string; end: string } | null {
   const date = new Date(`${dateStr}T00:00:00`);
   if (Number.isNaN(date.getTime())) return null;
@@ -1552,31 +1624,57 @@ const PIPELINE_STAGES = [
     value: "deposit",
     label: "Deposit",
     note: "Deposit paid",
-    hint: `The customer has paid something towards the invoice but is still under ${READY_PAYMENT_PERCENT}%, and is not marked Pending Complete or Complete. Only deposits paid from 1 Jan 2026 onward are counted. Deposit, Ready to Install, Pending Complete and Complete Installation are one-per-job; Need Attention sits on top of whichever of them a job is in.`,
+    hint: [
+      `Customer has paid something towards the invoice, but still under ${READY_PAYMENT_PERCENT}%`,
+      "Not marked Pending Complete or Complete",
+      "Only deposits paid from 1 Jan 2026 onward are counted",
+      "Each job is in one of Deposit, Ready to Install, Pending Complete or Complete Installation",
+      "Need Attention sits on top of whichever of them a job is in",
+    ],
   },
   {
     value: "ready",
     label: "Ready to Install",
     note: "New Ready & Special Case",
-    hint: `The invoice has reached ${READY_PAYMENT_PERCENT}% or more, and the customer's availability is Not Set or Reschedule — the job is cleared and still to be installed. A booked date does not move the job out of here; it just fills the date in beside the customer. Only payments from 1 Jan 2026 onward are counted.`,
+    hint: [
+      `Invoice has reached ${READY_PAYMENT_PERCENT}% or more`,
+      "Customer's availability is Not Set or Reschedule",
+      "The job is cleared and still to be installed",
+      "A booked date does not move the job out of here; it just fills the date in beside the customer",
+      "Only payments from 1 Jan 2026 onward are counted",
+    ],
   },
   {
     value: "pending_complete",
     label: "Pending Complete",
     note: "Reschedule & Pending",
-    hint: "The customer's availability is set to Pending Complete or Propose, or a remark says something is being waited on — e.g. \"pending wiring\", \"Pending batt\". \"Pending SEDA Approval\" does not count. Does not require a date or delivery run to already be booked — the status is enough on its own.",
+    hint: [
+      "Customer's availability is Pending Complete or Propose",
+      "Or a remark says something is being waited on, e.g. \"pending wiring\", \"Pending batt\"",
+      "\"Pending SEDA Approval\" does not count",
+      "No date or delivery run needs to be booked; the status is enough on its own",
+    ],
   },
   {
     value: "attention",
     label: "Need Attention",
     note: "Awaiting review, 2nd payment more than 28 working days",
-    hint: "Customers in Ready to Install awaiting review (over 28 working days or attention remarks).",
+    hint: [
+      "Customers in Ready to Install awaiting review",
+      "2nd payment more than 28 working days ago, or an attention remark",
+      "Also counted in the stage the job is in",
+    ],
   },
   {
     value: "complete",
     label: "Complete Installation",
     note: "Marked Complete",
-    hint: "The customer's availability is set to Complete, or the job is marked installed in the source system, or its installation date is at least 3 days behind us — enough margin for a job that ran a day or two late. A remark reporting something still outstanding holds the job in Pending Complete instead.",
+    hint: [
+      "Customer's availability is set to Complete",
+      "Or the job is marked installed in the source system",
+      "Or its installation date is at least 3 days ago (margin for a job that ran a day or two late)",
+      "A remark reporting something still outstanding keeps the job in Pending Complete instead",
+    ],
   },
 ] as const;
 
@@ -1587,6 +1685,13 @@ type StageValue = (typeof PIPELINE_STAGES)[number]["value"];
 // filter ran, so the option could only ever return nothing — selecting it now
 // admits them instead. Kept as a list rather than deleted so a future stage
 // that genuinely cannot apply here has somewhere to go.
+// Delivery Schedule's pages, chosen from its Delivery Status filter.
+type DeliveryStage = "propose" | "arranged";
+const DELIVERY_STAGES: { value: DeliveryStage; label: string }[] = [
+  { value: "propose", label: "Propose Delivery" },
+  { value: "arranged", label: "Arranged Delivery" },
+];
+
 const PLANNING_STAGES: { value: string; label: string }[] = [
   { value: "deposit", label: "Deposit" },
   { value: "to_arrange", label: "Ready to Install" },
@@ -2237,6 +2342,8 @@ type SharedOpsState = {
   // "<delivery date>|<job id>". The Google Sheet sync skips these, so a run or
   // customer deleted here does not come back at the next sync.
   deletedDeliveryStops?: string[];
+  // Delivery runs drafted on Propose Delivery (see OpsState.proposedDeliveryRuns).
+  proposedDeliveryRuns?: DeliveryRun[];
 };
 
 function readLocalJson<T>(key: string, fallback: T): T {
@@ -3504,6 +3611,10 @@ export default function DashboardPage() {
   const [deliveryRuns, setDeliveryRuns] = useState<DeliveryRun[]>([]);
   // See SharedOpsState.deletedDeliveryStops.
   const deletedDeliveryStopsRef = useRef<string[]>([]);
+  // Delivery Schedule's page (Arranged / Propose Delivery) and the runs
+  // drafted on Propose Delivery, kept apart from the arranged deliveryRuns.
+  const [deliveryStage, setDeliveryStage] = useState<DeliveryStage>("arranged");
+  const [proposedDeliveryRuns, setProposedDeliveryRuns] = useState<DeliveryRun[]>([]);
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [teamResources, setTeamResources] =
     useState<TeamResource[]>(defaultTeamResources);
@@ -3692,6 +3803,7 @@ export default function DashboardPage() {
       // Older saved states predate freezing, so it can be absent.
       setFrozenJobIds(new Set(state.frozenJobIds ?? []));
       deletedDeliveryStopsRef.current = state.deletedDeliveryStops ?? [];
+      setProposedDeliveryRuns(state.proposedDeliveryRuns ?? []);
       setSiteAssessments(state.siteAssessments ?? {});
       setScheduleDraft(normalizeDraft(state.scheduleDraft));
       if ((state as any)?.lastScheduleSync) {
@@ -4627,6 +4739,12 @@ export default function DashboardPage() {
     persistOps({ deletedDeliveryStops: next });
   }
 
+  function saveProposedDeliveryRuns(next: DeliveryRun[]) {
+    if (isReadOnlyRef.current) { setNotice("View-only access: only admins can make changes."); return; }
+    setProposedDeliveryRuns(next);
+    persistOps({ proposedDeliveryRuns: next });
+  }
+
   function saveDeliveryRuns(incoming: DeliveryRun[]) {
     if (isReadOnlyRef.current) { setNotice("View-only access: only admins can make changes."); return; }
     let next = incoming;
@@ -4661,6 +4779,293 @@ export default function DashboardPage() {
     window.localStorage.setItem(DELIVERY_RUNS_STORAGE_KEY, JSON.stringify(next));
     persistOps({ deliveryRuns: next });
   }
+
+  // Propose Delivery follows Propose to Install, by week:
+  // 1. A proposed run whose delivery day falls in the current week (or
+  //    earlier) moves to Arranged Delivery.
+  // 2. Next week's Propose to Install customers are copied onto next week's
+  //    proposed run, unless already on a proposed run, on an arranged
+  //    delivery run this week or later, or removed from Propose Delivery by
+  //    hand. Their installation date shows from Propose to Install (or, once
+  //    moved, Arranged Installation), so it stays current.
+  // Only an admin's open dashboard does this, once the shared data has loaded.
+  useEffect(() => {
+    if (loading || !storeOnline || !currentUser || isReadOnly) return;
+    const thisWeek = weekBounds(todayIso)?.start;
+    const nextWeek = nextWeekStart(todayIso);
+    if (!thisWeek || !nextWeek) return;
+    const weekOf = (date?: string) => (date ? weekBounds(date)?.start ?? "" : "");
+
+    // The first version put the whole week on one run ("propose-<Monday>"):
+    // dropped once, so its customers are grouped by the rules below.
+    let proposed = proposedDeliveryRuns.filter(
+      (run) => !(run.autoWeek && /^propose-\d{4}-\d{2}-\d{2}$/.test(run.id)),
+    );
+    const droppedWholeWeekRun = proposed.length !== proposedDeliveryRuns.length;
+
+    // Already planned: on any proposed run, or on an arranged delivery run this
+    // week or later (stock often goes out the week before installation).
+    const onDeliveryNextWeek = new Set<string>();
+    for (const run of proposed) {
+      run.jobIds.forEach((id) => onDeliveryNextWeek.add(id));
+    }
+    for (const run of deliveryRuns) {
+      if (weekOf(run.deliveryDate) >= thisWeek) {
+        run.jobIds.forEach((id) => onDeliveryNextWeek.add(id));
+      }
+    }
+    const activeIds = new Set(activeJobs.map((job) => job.id));
+    const dismissed = new Set(deletedDeliveryStopsRef.current);
+    const toAdd = proposedInstallsInWeek(nextWeek, scheduleDraft, activeJobs, groups).filter(
+      (entry) =>
+        activeIds.has(entry.jobId) &&
+        !onDeliveryNextWeek.has(entry.jobId) &&
+        !dismissed.has(proposeDismissKey(nextWeek, entry.jobId)),
+    );
+
+    // Grouped into runs: by area (postcode town, plus nearby customers), then
+    // by installation date, delivered 2 days before; a far address goes first
+    // on an early run (see lib/delivery-propose.ts).
+    if (toAdd.length) {
+      const jobById = new Map(activeJobs.map((job) => [job.id, job]));
+      const stopFor = (jobId: string, installDate: string): ProposeStop => {
+        const job = jobById.get(jobId);
+        return {
+          jobId,
+          installDate,
+          postcode: postcodeIn(`${job?.postcode || ""} ${job?.address || ""}`),
+          town: job?.city || "",
+        };
+      };
+      const planned = planDeliveryRuns(
+        toAdd.map((entry) => stopFor(entry.jobId, entry.date)),
+        warehouses,
+      );
+      const installDateOf = new Map(toAdd.map((entry) => [entry.jobId, entry.date]));
+      for (const plan of planned) {
+        // Joins an earlier run of the same day when they make one area.
+        const sameDay = proposed.filter(
+          (run) => run.autoWeek === nextWeek && run.deliveryDate === plan.deliveryDate,
+        );
+        const day = installDateOf.get(plan.jobIds[0]) || "";
+        const joined = sameDay.find(
+          (run) =>
+            planDeliveryRuns(
+              [...run.jobIds, ...plan.jobIds].map((id) => stopFor(id, day)),
+              warehouses,
+            ).length === 1,
+        );
+        if (joined) {
+          const order = planDeliveryRuns(
+            [...joined.jobIds, ...plan.jobIds].map((id) => stopFor(id, day)),
+            warehouses,
+          )[0];
+          proposed = proposed.map((run) =>
+            run.id === joined.id
+              ? {
+                  ...run,
+                  jobIds: order.jobIds,
+                  departureTime:
+                    (run.departureTime || "09:00") < order.departureTime
+                      ? run.departureTime
+                      : order.departureTime,
+                }
+              : run,
+          );
+          continue;
+        }
+        proposed = [
+          ...proposed,
+          {
+            id: `propose-${plan.deliveryDate}-${crypto.randomUUID().slice(0, 8)}`,
+            name: "",
+            deliveryDate: plan.deliveryDate,
+            warehouse: plan.warehouse || warehouses[0]?.name || "",
+            deliveryTeam: "Delivery Team 1",
+            deliveryPic: "",
+            contactNumber: "",
+            departureTime: plan.departureTime,
+            installationGroupId: "",
+            status: "pending_stock",
+            jobIds: plan.jobIds,
+            manual: true,
+            autoWeek: nextWeek,
+          },
+        ];
+      }
+    }
+
+    // A run whose delivery day is this week or earlier is due: it moves to
+    // Arranged Delivery (a Monday installation is delivered the Saturday
+    // before, so its run goes across straight away).
+    const due = proposed.filter((run) => {
+      const week = weekOf(run.deliveryDate);
+      return Boolean(week) && week <= thisWeek;
+    });
+    proposed = proposed.filter((run) => !due.includes(run));
+
+    if (!due.length && !toAdd.length && !droppedWholeWeekRun) return;
+
+    const patch: Partial<SharedOpsState> = { proposedDeliveryRuns: proposed };
+    setProposedDeliveryRuns(proposed);
+    if (due.length) {
+      const arranged = [
+        ...due
+          .filter((run) => !deliveryRuns.some((item) => item.id === run.id))
+          .map((run) => ({ ...run, manual: true, autoWeek: undefined })),
+        ...deliveryRuns,
+      ];
+      setDeliveryRuns(arranged);
+      window.localStorage.setItem(DELIVERY_RUNS_STORAGE_KEY, JSON.stringify(arranged));
+      patch.deliveryRuns = arranged;
+    }
+    persistOps(patch);
+  }, [
+    loading,
+    storeOnline,
+    currentUser,
+    isReadOnly,
+    todayIso,
+    proposedDeliveryRuns,
+    deliveryRuns,
+    groups,
+    scheduleDraft,
+    activeJobs,
+    warehouses,
+    persistOps,
+  ]);
+
+  // Propose to Install moves to Arranged Installation on its own, by week,
+  // alongside the Google Sheet (which keeps creating its own bookings):
+  // from Saturday the coming Monday's week is the current week (the same rule
+  // Arranged Installation shows weeks by). Everyone on Propose to Install for
+  // the current week (a placed date, or a preferred date with status Propose)
+  // becomes an Arranged Installation booking: one per team per day, id
+  // "auto-<date>-t<team>", crew names from the team's crew on Propose. A
+  // customer the sheet already arranged that week only loses the proposal.
+  // When the sheet later lists an "auto-" customer in the same week, the
+  // sheet sync takes them off the app's booking, so no one shows twice.
+  // Only an admin's open dashboard does this, once the shared data has loaded.
+  useEffect(() => {
+    if (loading || !storeOnline || !currentUser || isReadOnly) return;
+    const thisWeek = weekBounds(todayIso)?.start;
+    const arrangedWeek = weekBounds(addDaysIso(todayIso, 2))?.start;
+    if (!thisWeek || !arrangedWeek) return;
+    const weekOf = (date?: string) =>
+      date ? weekBounds(date.slice(0, 10))?.start ?? "" : "";
+    const isDue = (week: string) => week >= thisWeek && week <= arrangedWeek;
+    const jobById = new Map(activeJobs.map((job) => [job.id, job]));
+
+    const arrangedInWeek = new Set<string>();
+    for (const group of groups) {
+      const week = weekOf(group.installationDate);
+      if (week) group.jobIds.forEach((id) => arrangedInWeek.add(`${id}|${week}`));
+    }
+    const removed = new Set(
+      scheduleDraft.removals.map((r) => `${r.jobId}|${r.weekStart}`),
+    );
+
+    const moving: Placement[] = [];
+    const seen = new Set<string>();
+    for (const placement of scheduleDraft.placements) {
+      if (!isDue(placement.weekStart) || !placement.date) continue;
+      const job = jobById.get(placement.jobId);
+      if (!job || job.customerAvailabilityStatus === "complete") continue;
+      if (seen.has(placement.jobId)) continue;
+      seen.add(placement.jobId);
+      moving.push(placement);
+    }
+    for (const job of activeJobs) {
+      if (job.customerAvailabilityStatus !== "propose" || seen.has(job.id)) continue;
+      const date = (
+        job.secondPreferredInstallationDate ||
+        job.preferredInstallationDate ||
+        ""
+      ).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+      const week = weekOf(date);
+      if (!isDue(week) || removed.has(`${job.id}|${week}`)) continue;
+      seen.add(job.id);
+      moving.push({ jobId: job.id, weekStart: week, team: 1, date, slot: "am" });
+    }
+    if (!moving.length) return;
+
+    const toArrange = moving.filter(
+      (p) => !arrangedInWeek.has(`${p.jobId}|${weekOf(p.date)}`),
+    );
+    const movingKeys = new Set(moving.map((p) => `${p.jobId}|${p.weekStart}`));
+    const nextPlacements = scheduleDraft.placements.filter(
+      (p) => !movingKeys.has(`${p.jobId}|${p.weekStart}`),
+    );
+    const draftChanged = nextPlacements.length !== scheduleDraft.placements.length;
+    if (!toArrange.length && !draftChanged) return;
+
+    const patch: Partial<SharedOpsState> = {};
+    if (toArrange.length) {
+      const slotOrder: Record<string, number> = { am: 0, full: 0, pm: 1 };
+      const byBooking = new Map<string, string[]>();
+      [...toArrange]
+        .sort(
+          (a, b) =>
+            a.date.localeCompare(b.date) ||
+            a.team - b.team ||
+            (slotOrder[a.slot] ?? 0) - (slotOrder[b.slot] ?? 0),
+        )
+        .forEach((p) => {
+          const key = `${p.date.slice(0, 10)}|${p.team}`;
+          byBooking.set(key, [...(byBooking.get(key) ?? []), p.jobId]);
+        });
+      const nextGroups = [...groups];
+      byBooking.forEach((jobIds, key) => {
+        const [date, teamText] = key.split("|");
+        const team = Number(teamText) as TeamNumber;
+        const id = `auto-${date}-t${team}`;
+        const index = nextGroups.findIndex((group) => group.id === id);
+        if (index >= 0) {
+          const group = nextGroups[index];
+          nextGroups[index] = {
+            ...group,
+            jobIds: [...group.jobIds, ...jobIds.filter((jobId) => !group.jobIds.includes(jobId))],
+          };
+          return;
+        }
+        const crew = scheduleDraft.teamCrews?.[team];
+        nextGroups.push({
+          id,
+          name: `Team ${team}`,
+          area: "",
+          installationDate: date,
+          installationEndDate: date,
+          jobIds,
+          installationTeam: crew?.installationTeam || "",
+          wiringTeam: crew?.wiringTeam || "",
+          supervisors: crew?.siteSupervisor ? [crew.siteSupervisor] : [],
+          teamLabel: `Team ${team}`,
+        });
+      });
+      setGroups(nextGroups);
+      groupsRef.current = nextGroups;
+      window.localStorage.setItem(GROUPS_STORAGE_KEY, JSON.stringify(nextGroups));
+      patch.groups = nextGroups;
+    }
+    if (draftChanged) {
+      const nextDraft: ScheduleDraft = { ...scheduleDraft, placements: nextPlacements };
+      setScheduleDraft(nextDraft);
+      window.localStorage.setItem(SCHEDULE_DRAFT_STORAGE_KEY, JSON.stringify(nextDraft));
+      patch.scheduleDraft = nextDraft;
+    }
+    persistOps(patch);
+  }, [
+    loading,
+    storeOnline,
+    currentUser,
+    isReadOnly,
+    todayIso,
+    groups,
+    scheduleDraft,
+    activeJobs,
+    persistOps,
+  ]);
 
   function saveWarehouses(next: Warehouse[]) {
     if (isReadOnlyRef.current) { setNotice("View-only access: only admins can make changes."); return; }
@@ -5233,11 +5638,14 @@ export default function DashboardPage() {
                   label={stage.label}
                   value={stageCounts[stage.value]}
                   note={stage.note}
-                  hint={`${stage.hint} ${
+                  hint={[
+                    ...stage.hint,
                     active
-                      ? "Click again to clear the filter."
-                      : "Click to filter Installation Schedule to this stage."
-                  }`}
+                      ? "Click again to clear the filter"
+                      : "Click to filter Installation Schedule to this stage",
+                  ]
+                    .map((line) => `• ${line}`)
+                    .join("\n")}
                   icon={stageIcons[stage.value]}
                   tone={stageTones[stage.value]}
                   accent={stageAccents[stage.value]}
@@ -5355,13 +5763,23 @@ export default function DashboardPage() {
             style={{ display: view === "delivery" ? "contents" : "none" }}
           >
             <DeliveryPlanningView
-              runs={scopedDeliveryRuns}
+              stage={deliveryStage}
+              onStageChange={setDeliveryStage}
+              runs={
+                deliveryStage === "propose"
+                  ? proposedDeliveryRuns
+                  : scopedDeliveryRuns
+              }
               jobs={activeJobs}
               groupByJobId={groupByJobId}
               scheduleDraft={scheduleDraft}
               warehouses={warehouses}
               onChangeWarehouses={saveWarehouses}
-              onChange={saveDeliveryRuns}
+              onChange={
+                deliveryStage === "propose"
+                  ? saveProposedDeliveryRuns
+                  : saveDeliveryRuns
+              }
               onDeleteStops={rememberDeletedDeliveryStops}
               onUpdateJob={(job) => void saveJob(job)}
               pinnedJobIds={pinnedJobIds}
@@ -6665,6 +7083,23 @@ function InstallationGroupsView({
   >({});
   // Which row/field is mid-way through typing a brand-new team name after
   // picking "+ Add new…" in its dropdown.
+  // Arranged Installation: the row whose customer is being changed through
+  // the search box (an empty row always shows it).
+  const [customerSearchRowKey, setCustomerSearchRowKey] = useState<string | null>(null);
+  // Puts the customer picked in a row's search box on that row: in place of the
+  // one it had, or as the team's customer when the row was empty.
+  const setRowCustomer = (groupId: string, oldJobId: string, newJobId: string) => {
+    onGroupsChange(
+      groups.map((g) => {
+        if (g.id !== groupId) return g;
+        const next = oldJobId
+          ? g.jobIds.map((id) => (id === oldJobId ? newJobId : id))
+          : [...g.jobIds, newJobId];
+        return { ...g, jobIds: Array.from(new Set(next)) };
+      }),
+    );
+    setCustomerSearchRowKey(null);
+  };
   const [newTeamDraft, setNewTeamDraft] = useState<{
     rowKey: string;
     field: "installationTeam" | "wiringTeam";
@@ -8668,7 +9103,30 @@ function InstallationGroupsView({
                       {/* 2. Customer */}
                       <td>
                         <div className="rti-customer-wrap">
-                          {job ? (
+                          {planningFilter === "arranged" &&
+                          (!job || customerSearchRowKey === rowKey) ? (
+                            <div className="rti-customer-search">
+                              <DeliveryRunCustomerSearch
+                                compact
+                                jobs={jobs}
+                                currentJobIds={group.jobIds}
+                                onSelectCustomer={(newJobId) =>
+                                  setRowCustomer(group.id, jobId, newJobId)
+                                }
+                                onCancel={() => setCustomerSearchRowKey(null)}
+                              />
+                              {job && (
+                                <button
+                                  type="button"
+                                  className="icon-button"
+                                  title="Keep this customer"
+                                  onClick={() => setCustomerSearchRowKey(null)}
+                                >
+                                  <X size={13} />
+                                </button>
+                              )}
+                            </div>
+                          ) : job ? (
                             <>
                               {(() => {
                                 const rowDate = (rowVisit?.date || group.installationDate || "").slice(0, 10);
@@ -8707,6 +9165,20 @@ function InstallationGroupsView({
                               >
                                 {displayName(job.customerName)}
                               </span>
+                              {planningFilter === "arranged" && (
+                                <button
+                                  type="button"
+                                  className="rti-customer-change"
+                                  title="Search for another customer"
+                                  aria-label="Change customer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setCustomerSearchRowKey(rowKey);
+                                  }}
+                                >
+                                  <Search size={12} />
+                                </button>
+                              )}
                               <div className="rti-customer-popover" role="tooltip">
                                 <div className="rti-customer-popover-row">
                                   <span className="rti-customer-popover-label">SEDA approved:</span>
@@ -11020,9 +11492,9 @@ function DeliveryRunCustomerSearch({
           padding: "4px 8px",
           fontSize: "0.83rem",
           borderRadius: "4px",
-          border: "1px solid #cbd5e1",
-          background: "#ffffff",
-          color: "#0f172a",
+          border: "1px solid var(--line, #deded9)",
+          background: "var(--surface, #ffffff)",
+          color: "var(--ink, #252523)",
         }}
         placeholder={
           compact
@@ -11068,6 +11540,7 @@ function DeliveryRunCustomerSearch({
             onClick={() => setIsOpen(false)}
           />
           <ul
+            className="customer-search-list"
             style={{
               position: "absolute",
               top: "calc(100% + 4px)",
@@ -11078,9 +11551,9 @@ function DeliveryRunCustomerSearch({
               overflowY: "auto",
               padding: "4px 0",
               margin: 0,
-              background: "#ffffff",
-              color: "#0f172a",
-              border: "1px solid #cbd5e1",
+              background: "var(--surface, #ffffff)",
+              color: "var(--ink, #252523)",
+              border: "1px solid var(--line, #deded9)",
               borderRadius: "6px",
               boxShadow: "0 10px 25px -5px rgba(15, 23, 42, 0.25)",
               listStyle: "none",
@@ -11101,7 +11574,7 @@ function DeliveryRunCustomerSearch({
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
-                    borderBottom: "1px solid #e2e8f0",
+                    borderBottom: "1px solid var(--line, #deded9)",
                   }}
                   onMouseDown={(e) => {
                     e.preventDefault();
@@ -11130,6 +11603,8 @@ function DeliveryRunCustomerSearch({
 }
 
 function DeliveryPlanningView({
+  stage,
+  onStageChange,
   runs,
   jobs,
   groupByJobId,
@@ -11148,6 +11623,10 @@ function DeliveryPlanningView({
   syncingSheet,
   lastScheduleSync,
 }: {
+  // Arranged Delivery (the planned runs) or Propose Delivery (drafted runs,
+  // stored apart); `runs` and `onChange` are that page's list.
+  stage: DeliveryStage;
+  onStageChange: (stage: DeliveryStage) => void;
   runs: DeliveryRun[];
   jobs: InstallationJob[];
   groupByJobId: Map<string, InstallationGroup>;
@@ -11169,6 +11648,9 @@ function DeliveryPlanningView({
   lastScheduleSync?: string | null;
 }) {
   const todayIso = malaysiaToday();
+  // No data: a dash on Arranged Delivery, left blank on Propose Delivery.
+  const dash = (text: string) =>
+    stage === "propose" && /^[–—-]?$/.test(text) ? "" : text;
   const jobById = useMemo(
     () => new Map(jobs.map((job) => [job.id, job])),
     [jobs],
@@ -11254,7 +11736,13 @@ function DeliveryPlanningView({
     return latest || (deliveryWeeks.length > 0 ? deliveryWeeks[deliveryWeeks.length - 1] : "");
   }, [runs, deliveryWeeks]);
 
-  const activeDeliveryWeek = selectedDeliveryWeek ?? latestDeliveryWeek;
+  // Propose Delivery opens on next week (the week it plans); Arranged Delivery
+  // on its latest week, or the current week when it has no runs yet.
+  const activeDeliveryWeek =
+    selectedDeliveryWeek ??
+    (stage === "propose"
+      ? nextWeekStart(todayIso) || "all"
+      : latestDeliveryWeek || weekBounds(todayIso)?.start || "all");
 
   const allNavWeeks = useMemo(() => {
     const set = new Set(deliveryWeeks);
@@ -11459,6 +11947,13 @@ function DeliveryPlanningView({
   // A run synced from the Google Sheet would come back at the next sync, so
   // its deleted customer deliveries are remembered for the sync to skip.
   function rememberSheetStops(run: DeliveryRun, jobIds: string[]) {
+    // Propose Delivery: a customer taken off is not copied back from Propose
+    // to Install for that week.
+    if (stage === "propose") {
+      const week = run.autoWeek || weekBounds(run.deliveryDate)?.start;
+      if (week) onDeleteStops?.(jobIds.map((jobId) => proposeDismissKey(week, jobId)));
+      return;
+    }
     if (isManualDeliveryRun(run) || !run.deliveryDate) return;
     onDeleteStops?.(jobIds.map((jobId) => `${run.deliveryDate}|${jobId}`));
   }
@@ -11758,32 +12253,111 @@ function DeliveryPlanningView({
       workCategoryFilter !== ALL_JOBS,
   );
 
+  const deliveryStageSelect = (
+    <label className="schedule-search">
+      <span>Delivery Status</span>
+      <select
+        value={stage}
+        onChange={(event) => {
+          const next = event.target.value as DeliveryStage;
+          // Propose Delivery has no Month or year filter: drop it there.
+          if (next === "propose") setPeriodFilter("");
+          // Each page opens on its own week.
+          setSelectedDeliveryWeek(null);
+          onStageChange(next);
+        }}
+        aria-label="Choose the Delivery Schedule page"
+      >
+        {DELIVERY_STAGES.map((stage) => (
+          <option key={stage.value} value={stage.value}>
+            {stage.label}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
+  // Customer search and week navigation: the same controls (and the same
+  // search text and week) on Arranged Delivery and Propose Delivery.
+  const customerSearchField = (
+    <label className="schedule-search">
+      <span>Customer</span>
+      <input
+        type="search"
+        className="customer-invoice-search"
+        value={customerQuery}
+        onChange={(event) => setCustomerQuery(event.target.value)}
+        placeholder="Search customer, invoice, address, site supervisor…"
+        aria-label="Search customer name, invoice number, address or site supervisor"
+      />
+    </label>
+  );
+
+  const weekNav = (
+    <>
+      <button
+        type="button"
+        className="button secondary"
+        onClick={handlePrevDeliveryWeek}
+        disabled={allNavWeeks.indexOf(activeDeliveryWeek) <= 0}
+        title="Previous week"
+      >
+        <ChevronLeft size={16} />
+        Previous
+      </button>
+      <select
+        className="arranged-week-select"
+        value={activeDeliveryWeek}
+        onChange={(e) => {
+          const val = e.target.value;
+          startTransition(() => {
+            setSelectedDeliveryWeek(val);
+          });
+        }}
+        aria-label="Select week"
+      >
+        {allNavWeeks.map((w) => (
+          <option key={w} value={w}>
+            Week {weekRangeLabel(w)} {w === latestDeliveryWeek ? "(Latest)" : ""}
+          </option>
+        ))}
+        <option value="all">All Weeks</option>
+      </select>
+      <button
+        type="button"
+        className="button secondary"
+        onClick={handleNextDeliveryWeek}
+        disabled={
+          activeDeliveryWeek === "all" ||
+          allNavWeeks.indexOf(activeDeliveryWeek) === allNavWeeks.length - 1
+        }
+        title="Next week"
+      >
+        Next
+        <ChevronRight size={16} />
+      </button>
+    </>
+  );
+
   return (
     <>
       <div className="installation-schedule-filter-bar delivery-schedule-filter-bar">
         <div className="schedule-filters">
-          <label className="schedule-search">
-            <span>Month or year</span>
-            <input
-              type="search"
-              className="second-payment-search"
-              value={periodFilter}
-              onChange={(event) => setPeriodFilter(event.target.value)}
-              placeholder="August, 2026, August 2026…"
-              aria-label="Filter by delivery month or year"
-            />
-          </label>
-          <label className="schedule-search">
-            <span>Customer</span>
-            <input
-              type="search"
-              className="customer-invoice-search"
-              value={customerQuery}
-              onChange={(event) => setCustomerQuery(event.target.value)}
-              placeholder="Search customer, invoice, address, site supervisor…"
-              aria-label="Search customer name, invoice number, address or site supervisor"
-            />
-          </label>
+          {deliveryStageSelect}
+          {stage === "arranged" && (
+            <label className="schedule-search">
+              <span>Month or year</span>
+              <input
+                type="search"
+                className="second-payment-search"
+                value={periodFilter}
+                onChange={(event) => setPeriodFilter(event.target.value)}
+                placeholder="August, 2026, August 2026…"
+                aria-label="Filter by delivery month or year"
+              />
+            </label>
+          )}
+          {customerSearchField}
           {filtered && (
             <button
               type="button"
@@ -11802,52 +12376,24 @@ function DeliveryPlanningView({
       <div className="planning-panel">
         <div className="planning-heading delivery-schedule-heading">
           <div>
-            <h2>Delivery Schedule</h2>
-            <p>Group customer materials into warehouse delivery routes.</p>
+            {stage === "propose" ? (
+              <>
+                <h2>Propose Delivery</h2>
+                <p>
+                  Next week&apos;s Propose to Install customers. A run moves to
+                  Arranged Delivery when its week starts.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2>Arranged Delivery</h2>
+                <p>Group customer materials into warehouse delivery routes.</p>
+              </>
+            )}
           </div>
           <div className="planning-heading-actions arranged-week-nav">
-            <button
-              type="button"
-              className="button secondary"
-              onClick={handlePrevDeliveryWeek}
-              disabled={allNavWeeks.indexOf(activeDeliveryWeek) <= 0}
-              title="Previous week"
-            >
-              <ChevronLeft size={16} />
-              Previous
-            </button>
-            <select
-              className="arranged-week-select"
-              value={activeDeliveryWeek}
-              onChange={(e) => {
-                const val = e.target.value;
-                startTransition(() => {
-                  setSelectedDeliveryWeek(val);
-                });
-              }}
-              aria-label="Select week"
-            >
-              {allNavWeeks.map((w) => (
-                <option key={w} value={w}>
-                  Week {weekRangeLabel(w)} {w === latestDeliveryWeek ? "(Latest)" : ""}
-                </option>
-              ))}
-              <option value="all">All Weeks</option>
-            </select>
-            <button
-              type="button"
-              className="button secondary"
-              onClick={handleNextDeliveryWeek}
-              disabled={
-                activeDeliveryWeek === "all" ||
-                allNavWeeks.indexOf(activeDeliveryWeek) === allNavWeeks.length - 1
-              }
-              title="Next week"
-            >
-              Next
-              <ChevronRight size={16} />
-            </button>
-            {onSyncGoogleSheet && (
+            {weekNav}
+            {onSyncGoogleSheet && stage === "arranged" && (
               <button
                 type="button"
                 className="button secondary sync-google-sheet-btn"
@@ -11901,6 +12447,8 @@ function DeliveryPlanningView({
                   <td colSpan={12}>
                     {runs.length
                       ? "No delivery run matches these filters."
+                      : stage === "propose"
+                      ? "No proposed delivery runs this week. Next week's Propose to Install customers appear here automatically; the lorry button adds a run by hand."
                       : "No delivery runs yet."}
                   </td>
                 </tr>
@@ -11942,7 +12490,7 @@ function DeliveryPlanningView({
                               ) : run.deliveryDate ? (
                                 formatDateOnly(run.deliveryDate)
                               ) : (
-                                "—"
+                                dash("—")
                               )}
                             </strong>
                             <div className="rti-slot-time-wrap">
@@ -12030,21 +12578,23 @@ function DeliveryPlanningView({
                     >
                       <th colSpan={12} scope="colgroup">
                         <div className="rti-team-header-main">
-                          {/* Delete: first in the header so it is always in view,
-                              on every run (made here or synced from the sheet). */}
-                          <button
-                            type="button"
-                            className="rti-run-delete-btn"
-                            title="Delete delivery run"
-                            aria-label={`Delete delivery run ${formatDateOnly(run.deliveryDate) || ""}`.trim()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              deleteRun(run, runJobs.length);
-                            }}
-                          >
-                            <Trash2 size={14} />
-                            <span>Delete</span>
-                          </button>
+                          {/* Delete: Propose Delivery only (Arranged Delivery has
+                              none), first in the header so it is always in view. */}
+                          {stage === "propose" && (
+                            <button
+                              type="button"
+                              className="rti-run-delete-btn"
+                              title="Delete delivery run"
+                              aria-label={`Delete delivery run ${formatDateOnly(run.deliveryDate) || ""}`.trim()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteRun(run, runJobs.length);
+                              }}
+                            >
+                              <Trash2 size={14} />
+                              <span>Delete</span>
+                            </button>
+                          )}
                           <div className="rti-crew-grid">
                             <div className="rti-crew-col">
                               <label
@@ -12276,6 +12826,33 @@ function DeliveryPlanningView({
                           ...(patch.time !== undefined ? { arrivalTime: patch.time || null } : {}),
                         });
                       };
+                      // Propose Delivery: every edit stays on this proposed
+                      // run's stop, never on the customer's job.
+                      const isPropose = stage === "propose";
+                      const saveStopField = (
+                        kind: keyof DeliveryStopItems,
+                        text: string,
+                      ) => {
+                        const base: DeliveryStopItems = stopItem ?? {
+                          panel: derivedPowerOutput(job),
+                          inverter: inverterText(job),
+                          battery:
+                            job.battery && job.battery !== "Not available"
+                              ? job.battery
+                              : "",
+                        };
+                        updateRun(run.id, {
+                          stopItems: {
+                            ...run.stopItems,
+                            [job.id]: { ...base, [kind]: text },
+                          },
+                        });
+                      };
+                      const stopAddress =
+                        stopItem?.address ??
+                        (isWarehouse || isWarehouseScheduleJob(job)
+                          ? job.address || ""
+                          : titleCase(job.address || ""));
                       const stopItemCell = (
                         kind: keyof DeliveryStopItems,
                         value: string,
@@ -12295,13 +12872,8 @@ function DeliveryPlanningView({
                             onBlur={(event) => {
                               const text = event.target.value;
                               if (text === value) return;
-                              if (stopItem) {
-                                updateRun(run.id, {
-                                  stopItems: {
-                                    ...run.stopItems,
-                                    [job.id]: { ...stopItem, [kind]: text },
-                                  },
-                                });
+                              if (stopItem || isPropose) {
+                                saveStopField(kind, text);
                               } else {
                                 saveToJob(text);
                               }
@@ -12404,7 +12976,7 @@ function DeliveryPlanningView({
                               {isJobWarehouse ? (
                                 <span
                                   className="rti-name rti-warehouse-name"
-                                  title={`Phone: ${job.customerPhone || "–"}`}
+                                  title={`Phone: ${job.customerPhone || dash("–")}`}
                                 >
                                   {job.customerName}
                                 </span>
@@ -12412,9 +12984,9 @@ function DeliveryPlanningView({
                                 <span
                                   className="rti-name"
                                   title={`Phone: ${
-                                    job.customerPhone || "–"
+                                    job.customerPhone || dash("–")
                                   } · Email: ${
-                                    job.customerEmail || "–"
+                                    job.customerEmail || dash("–")
                                   } · SEDA approved: ${
                                     job.sedaApprovedDate
                                       ? shortDate(job.sedaApprovedDate)
@@ -12422,7 +12994,7 @@ function DeliveryPlanningView({
                                       ? "Approved"
                                       : job.sedaStatus || "Pending"
                                   } · 2nd payment: ${
-                                    shortDate(job.secondPaymentDate) || "–"
+                                    shortDate(job.secondPaymentDate) || dash("–")
                                   }`}
                                 >
                                   {displayName(job.customerName)}
@@ -12439,7 +13011,7 @@ function DeliveryPlanningView({
                                   <span className="rti-customer-popover-val">
                                     {job.customerPhone
                                       ? formatPhone(job.customerPhone)
-                                      : "–"}
+                                      : dash("–")}
                                   </span>
                                 </div>
                                 <div className="rti-customer-popover-row">
@@ -12447,7 +13019,7 @@ function DeliveryPlanningView({
                                     Email:
                                   </span>
                                   <span className="rti-customer-popover-val">
-                                    {job.customerEmail || "–"}
+                                    {job.customerEmail || dash("–")}
                                   </span>
                                 </div>
                                 <div className="rti-customer-popover-row">
@@ -12467,7 +13039,7 @@ function DeliveryPlanningView({
                                     2nd payment:
                                   </span>
                                   <span className="rti-customer-popover-val">
-                                    {shortDate(job.secondPaymentDate) || "–"}
+                                    {shortDate(job.secondPaymentDate) || dash("–")}
                                   </span>
                                 </div>
                                 <div className="rti-customer-popover-row">
@@ -12510,27 +13082,68 @@ function DeliveryPlanningView({
                                   {isSwapping ? "Cancel" : "Change"}
                                 </button>
                               )}
-                              <button
-                                type="button"
-                                className="rti-link rti-stop-remove-link"
-                                style={{ fontSize: "11px", marginTop: "2px" }}
-                                title="Remove customer from this delivery run"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (
-                                    window.confirm(
-                                      `Remove ${displayName(job.customerName)} from this delivery run?`,
+                              {/* Remove: Propose Delivery only. */}
+                              {stage === "propose" && (
+                                <button
+                                  type="button"
+                                  className="rti-link rti-stop-remove-link"
+                                  style={{ fontSize: "11px", marginTop: "2px" }}
+                                  title="Remove customer from this delivery run"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (
+                                      window.confirm(
+                                        `Remove ${displayName(job.customerName)} from this delivery run?`,
+                                      )
                                     )
-                                  )
-                                    removeStop(run, job.id, stopIndex);
-                                }}
-                              >
-                                Remove
-                              </button>
+                                      removeStop(run, job.id, stopIndex);
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              )}
                             </div>
                           </td>
 
-                          {/* 3. Address */}
+                          {/* 3. Address (editable on Propose Delivery, kept on this run) */}
+                          {isPropose ? (
+                            <td
+                              className="rti-edit-cell"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div style={{ display: "flex", alignItems: "flex-start", gap: "4px" }}>
+                                <textarea
+                                  className="rti-cell-textarea"
+                                  rows={3}
+                                  defaultValue={stopAddress}
+                                  key={`address-${run.id}-${job.id}-${stopIndex}-${stopAddress}`}
+                                  placeholder="Delivery address"
+                                  onBlur={(event) => {
+                                    const text = event.target.value.trim();
+                                    if (text === stopAddress) return;
+                                    saveStopField("address", text);
+                                  }}
+                                  aria-label={`Address for ${displayName(job.customerName)}`}
+                                />
+                                {stopAddress && (
+                                  <button
+                                    type="button"
+                                    className="rti-link"
+                                    title="Open address in Google Maps"
+                                    aria-label="Open address in Google Maps"
+                                    onClick={() =>
+                                      window.open(
+                                        `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(stopAddress)}`,
+                                        "_blank",
+                                      )
+                                    }
+                                  >
+                                    <MapPin size={13} />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          ) : (
                           <td>
                             {job.address ? (
                               <button
@@ -12555,18 +13168,19 @@ function DeliveryPlanningView({
                               </button>
                             ) : (
                               <span className="run-field-readout is-empty">
-                                —
+                                {dash("—")}
                               </span>
                             )}
                           </td>
+                          )}
 
                           {/* 4. Agent */}
                           <td className="rti-agent">
-                            {job.agentName?.trim().toUpperCase() || "–"}
+                            {job.agentName?.trim().toUpperCase() || dash("–")}
                           </td>
 
                           {/* 5. Phase */}
-                          <td>{phaseText(job)}</td>
+                          <td>{dash(phaseText(job))}</td>
 
                           {/* 6. Panel: this trip's panels (the sheet's own cell when synced) */}
                           {stopItemCell(
@@ -12710,7 +13324,7 @@ function DeliveryPlanningView({
                                     Installation team:
                                   </span>
                                   <span className="rti-inst-popover-val">
-                                    {installTeam || (proposedPlacement ? `Team ${proposedPlacement.team}` : "–")}
+                                    {installTeam || (proposedPlacement ? `Team ${proposedPlacement.team}` : dash("–"))}
                                   </span>
                                 </div>
                                 <div className="rti-inst-popover-row">
@@ -12718,7 +13332,7 @@ function DeliveryPlanningView({
                                     Wiring team:
                                   </span>
                                   <span className="rti-inst-popover-val">
-                                    {wiringTeam || "–"}
+                                    {wiringTeam || dash("–")}
                                   </span>
                                 </div>
                                 <div className="rti-inst-popover-row">
@@ -12726,7 +13340,7 @@ function DeliveryPlanningView({
                                     Site supervisor:
                                   </span>
                                   <span className="rti-inst-popover-val">
-                                    {supervisorText || "–"}
+                                    {supervisorText || dash("–")}
                                   </span>
                                 </div>
                               </div>
@@ -12735,7 +13349,7 @@ function DeliveryPlanningView({
 
                           {/* 10. Scheduling Team */}
                           <td className={`rti-scheduling-team-cell ${teamColorClass}`}>
-                            {schedulingTeamText || "–"}
+                            {schedulingTeamText || dash("–")}
                           </td>
 
                           {/* 11. Stock / Remark & Remove Stop */}
@@ -12760,6 +13374,11 @@ function DeliveryPlanningView({
                                     event.target.value,
                                   );
                                   if (text === rowRemark) return;
+                                  // Propose Delivery keeps its remark on the run.
+                                  if (isPropose) {
+                                    saveStopField("remark", text);
+                                    return;
+                                  }
                                   if (hasSheetRemark && stopItem) {
                                     updateRun(run.id, {
                                       stopItems: {
@@ -12779,6 +13398,19 @@ function DeliveryPlanningView({
                                 )}`}
                               />
                             </div>
+                            {/* Propose Delivery: stock goes out 1-2 days before
+                                installation; a same-day delivery needs a remark. */}
+                            {isPropose && run.deliveryDate && instDay ? (
+                              run.deliveryDate > instDay ? (
+                                <div className="rti-delivery-date-warning" role="alert">
+                                  Delivery is after the installation date.
+                                </div>
+                              ) : run.deliveryDate === instDay && !rowRemark ? (
+                                <div className="rti-delivery-date-warning" role="alert">
+                                  Same-day delivery: add a remark.
+                                </div>
+                              ) : null
+                            ) : null}
                           </td>
                         </tr>
                         {isSwapping && (
@@ -12795,6 +13427,7 @@ function DeliveryPlanningView({
                                 jobs={jobs}
                                 currentJobIds={run.jobIds}
                                 onSelectCustomer={(selectedJobId) => {
+                                  rememberSheetStops(run, [job.id]);
                                   updateRun(run.id, {
                                     jobIds: run.jobIds.map((id) =>
                                       id === job.id ? selectedJobId : id,

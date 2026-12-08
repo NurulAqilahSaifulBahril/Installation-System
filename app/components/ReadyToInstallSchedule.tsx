@@ -202,7 +202,7 @@ function inverterText(job: InstallationJob) {
 function phaseText(job: InstallationJob) {
   if (job.phase === "Single phase") return "Single";
   if (job.phase === "Three phase") return "Three";
-  return "–";
+  return "";
 }
 
 function townOf(job: InstallationJob) {
@@ -289,13 +289,12 @@ function OpenSlotCustomerSearch({
         className="rti-customer-search-input"
         placeholder="Search customer to add…"
         value={query}
-        onFocus={() => setIsOpen(true)}
         onChange={(e) => {
           setQuery(e.target.value);
           setIsOpen(true);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && filtered.length > 0) {
+          if (e.key === "Enter" && query.trim() !== "" && filtered.length > 0) {
             onSelectCustomer(filtered[0].job.id);
             setQuery("");
             setIsOpen(false);
@@ -304,13 +303,15 @@ function OpenSlotCustomerSearch({
           }
         }}
       />
-      {isOpen && (
+      {/* The list appears only once a name is typed, showing its matches. */}
+      {isOpen && query.trim() !== "" && (
         <>
           <div
             style={{ position: "fixed", inset: 0, zIndex: 999 }}
             onClick={() => setIsOpen(false)}
           />
           <ul
+            className="customer-search-list"
             style={{
               position: "absolute",
               top: "calc(100% + 2px)",
@@ -321,11 +322,11 @@ function OpenSlotCustomerSearch({
               overflowY: "auto",
               padding: "4px 0",
               margin: 0,
-              background: "#1e293b",
-              color: "#f8fafc",
-              border: "1px solid rgba(255,255,255,0.2)",
+              background: "var(--surface, #ffffff)",
+              color: "var(--ink, #252523)",
+              border: "1px solid var(--line, #deded9)",
               borderRadius: "6px",
-              boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.6)",
+              boxShadow: "0 10px 25px -5px rgba(15, 23, 42, 0.25)",
               listStyle: "none",
             }}
           >
@@ -347,7 +348,7 @@ function OpenSlotCustomerSearch({
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
-                      borderBottom: "1px solid rgba(255,255,255,0.06)",
+                      borderBottom: "1px solid var(--line, #deded9)",
                     }}
                     onMouseDown={(e) => {
                       e.preventDefault();
@@ -1237,39 +1238,29 @@ export default function ReadyToInstallSchedule({
 
   /* -------------------------------- derived -------------------------------- */
 
-  // Rain forecast rendered directly on the slot.
+  // Rain on the slot: only the rain icon; the details show on hover.
   function renderSlotRain(teamNum: TeamNumber, date: string) {
     const region = TEAM_REGION[teamNum];
     const dayWeather = weather[region]?.[date];
     const chance = dayWeather?.rainProbability ?? 0;
     const isHeld = scheduleDraft.rainHoldDays.includes(date);
     const isRain = chance >= RAIN_WARNING_PERCENT;
+    if (!isHeld && !isRain) return null;
 
-    if (isHeld) {
-      return (
-        <div className="rti-slot-rain is-held" role="status" title={`${dayLabel(date)} is on hold for rain`}>
-          <span className="rti-slot-rain-label">
-            <CloudRain size={10} /> Rain hold
-          </span>
-        </div>
-      );
-    }
-
-    if (isRain) {
-      return (
-        <div
-          className="rti-slot-rain is-warning"
-          role="status"
-          title={`Rain expected on ${dayLabel(date)}: ${chance}% chance`}
-        >
-          <span className="rti-slot-rain-label">
-            <CloudRain size={10} /> Rain expected ({chance}%)
-          </span>
-        </div>
-      );
-    }
-
-    return null;
+    const detail = isHeld
+      ? `Rain hold: ${dayLabel(date)} is on hold for rain` +
+        (isRain ? ` (${chance}% chance of rain)` : "")
+      : `Rain expected on ${dayLabel(date)}: ${chance}% chance of rain`;
+    return (
+      <span
+        className={`rti-rain-icon ${isHeld ? "is-held" : "is-warning"}`}
+        role="img"
+        title={detail}
+        aria-label={detail}
+      >
+        <CloudRain size={15} />
+      </span>
+    );
   }
 
 
@@ -2124,15 +2115,15 @@ export default function ReadyToInstallSchedule({
                         return (
                           <tr key={key} className="rti-row is-holiday">
                             {renderSlotCell(null, true)}
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
-                            <td><span className="rti-muted">—</span></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
+                            <td><span className="rti-muted" /></td>
                             <td>
                               <span className="rti-holiday-tag">{holidayName}</span>
                             </td>
@@ -2152,24 +2143,31 @@ export default function ReadyToInstallSchedule({
                                 onSelectCustomer={(jobId) => addToSlot(jobId, ref)}
                               />
                             ) : (
-                              <span className="rti-muted">—</span>
+                              <span className="rti-muted" />
                             )}
                           </td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
-                          <td><span className="rti-muted">—</span></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
+                          <td><span className="rti-muted" /></td>
                           <td>
-                            {entry.openReason && entry.openReason !== "No ready customer left" ? (
-                              <span className={entry.openReason === "Rain day on hold" ? "rti-rain-tag" : "rti-badge"}>
-                                {entry.openReason}
+                            {entry.openReason === "Rain day on hold" ? (
+                              <span
+                                className="rti-rain-icon is-held"
+                                role="img"
+                                title={`Rain hold: ${dayLabel(day.date)} is on hold for rain`}
+                                aria-label={`Rain hold: ${dayLabel(day.date)} is on hold for rain`}
+                              >
+                                <CloudRain size={15} />
                               </span>
+                            ) : entry.openReason && entry.openReason !== "No ready customer left" ? (
+                              <span className="rti-badge">{entry.openReason}</span>
                             ) : (
-                              <span className="rti-muted">—</span>
+                              <span className="rti-muted" />
                             )}
                           </td>
                         </tr>
@@ -2216,7 +2214,7 @@ export default function ReadyToInstallSchedule({
                                     <input
                                       type="text"
                                       className="rti-crew-input"
-                                      value={entryGroup.installationTeam || displayInstallTeam || "—"}
+                                      value={entryGroup.installationTeam || displayInstallTeam || ""}
                                       readOnly
                                     />
                                   </div>
@@ -2225,7 +2223,7 @@ export default function ReadyToInstallSchedule({
                                     <input
                                       type="text"
                                       className="rti-crew-input"
-                                      value={entryGroup.wiringTeam || displayWiringTeam || "—"}
+                                      value={entryGroup.wiringTeam || displayWiringTeam || ""}
                                       readOnly
                                     />
                                   </div>
@@ -2237,7 +2235,7 @@ export default function ReadyToInstallSchedule({
                                       value={
                                         entryGroup.supervisors && entryGroup.supervisors.length > 0
                                           ? entryGroup.supervisors.join(", ")
-                                          : displaySupervisor || "—"
+                                          : displaySupervisor || ""
                                       }
                                       readOnly
                                     />
@@ -2250,7 +2248,7 @@ export default function ReadyToInstallSchedule({
                                       value={
                                         entryGroup.wiringMembers && entryGroup.wiringMembers.length > 0
                                           ? entryGroup.wiringMembers.join(", ")
-                                          : "—"
+                                          : ""
                                       }
                                       readOnly
                                     />
@@ -2263,7 +2261,7 @@ export default function ReadyToInstallSchedule({
                                       value={
                                         entryGroup.cars && entryGroup.cars.length > 0
                                           ? entryGroup.cars.join(", ")
-                                          : "—"
+                                          : ""
                                       }
                                       readOnly
                                     />
@@ -2295,7 +2293,7 @@ export default function ReadyToInstallSchedule({
                               <button
                                 type="button"
                                 className="rti-name-link"
-                                title={`SEDA approved: ${job.sedaApprovedDate ? shortDate(job.sedaApprovedDate) : isSedaApproved(job.sedaStatus) ? "Approved" : (job.sedaStatus || "Pending")} · 2nd payment: ${shortDate(job.secondPaymentDate) || "–"}\nClick to see in queue`}
+                                title={`SEDA approved: ${job.sedaApprovedDate ? shortDate(job.sedaApprovedDate) : isSedaApproved(job.sedaStatus) ? "Approved" : (job.sedaStatus || "Pending")} · 2nd payment: ${shortDate(job.secondPaymentDate) || ""}\nClick to see in queue`}
                                 onClick={() => onOpenInQueue(job.id)}
                               >
                                 {displayName(job.customerName)}
@@ -2307,7 +2305,7 @@ export default function ReadyToInstallSchedule({
                                 </div>
                                 <div className="rti-customer-popover-row">
                                   <span className="rti-customer-popover-label">2nd payment:</span>
-                                  <span className="rti-customer-popover-val">{shortDate(job.secondPaymentDate) || "–"}</span>
+                                  <span className="rti-customer-popover-val">{shortDate(job.secondPaymentDate) || ""}</span>
                                 </div>
                                 <div className="rti-customer-popover-row">
                                   <span className="rti-customer-popover-label">Payment status:</span>
@@ -2338,9 +2336,9 @@ export default function ReadyToInstallSchedule({
                               </span>
                             )}
                           </td>
-                          <td>{formatPhone(job.customerPhone) || "–"}</td>
-                          <td className="rti-email">{job.customerEmail || "–"}</td>
-                          <td className="rti-agent">{job.agentName?.trim().toUpperCase() || "–"}</td>
+                          <td>{formatPhone(job.customerPhone) || ""}</td>
+                          <td className="rti-email">{job.customerEmail || ""}</td>
+                          <td className="rti-agent">{job.agentName?.trim().toUpperCase() || ""}</td>
                           <td>{phaseText(job)}</td>
                           <td className="rti-edit-cell">
                             <textarea
