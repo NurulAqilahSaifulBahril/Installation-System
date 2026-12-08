@@ -57,13 +57,14 @@ export function middleware(request: NextRequest) {
   }
 
   const loginUrl = request.nextUrl.clone();
-  // On the public Railway deployment the bare link is shared as the
-  // Inventory Management site, so a signed-out visitor to "/" lands on
-  // /warehouse instead of the admin login. The desktop app and localhost
-  // keep the Scheduling login; /login stays reachable everywhere.
+  // The Inventory Management Railway site (inventory-managementsystem.up.railway.app)
+  // is shared as a bare link, so a signed-out visitor to "/" there lands on
+  // /warehouse. Every other host, the Scheduling system's Railway site
+  // (schedulingsystem-project.up.railway.app) included, keeps the Scheduling
+  // login; /login and /warehouse stay reachable everywhere.
   const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? "";
-  loginUrl.pathname =
-    pathname === "/" && host.endsWith(".up.railway.app") ? "/warehouse" : "/login";
+  const isInventorySite = host.startsWith("inventory") && host.endsWith(".up.railway.app");
+  loginUrl.pathname = pathname === "/" && isInventorySite ? "/warehouse" : "/login";
   loginUrl.search = "";
   return withAppId(NextResponse.redirect(loginUrl));
 }
