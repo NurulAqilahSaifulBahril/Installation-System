@@ -2,9 +2,10 @@ import { NextResponse } from "next/server";
 import { warehouseJobs } from "@/lib/warehouse-jobs";
 import { AuthError } from "@/lib/auth";
 import { requireUser } from "@/lib/warehouse-auth";
-import { malaysiaToday } from "@/lib/dates";
 import { readOpsState } from "@/lib/ops-store";
 import { cleanDeliveryStockRemark } from "@/lib/delivery-remark";
+import { isSedaApproved } from "@/lib/types";
+import { formatPanelDisplay } from "@/lib/panel-utils";
 import type { InstallationJob } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -21,6 +22,11 @@ export type DeliveryCustomer = {
   invoice: string;
   name: string;
   phone: string;
+  // The Scheduling system's customer pop-up: email, SEDA approval, 2nd payment, % paid.
+  email: string;
+  seda: string;
+  secondPaymentDate: string;
+  paymentPercent: number;
   address: string;
   agent: string;
   phase: string;
@@ -28,6 +34,11 @@ export type DeliveryCustomer = {
   inverter: string;
   // The stop's battery as written on the Scheduling system's Delivery Schedule ("" = none).
   batteryText: string;
+  // Crossed out in the Google Sheet (cancelled): shown struck through under the cell.
+  inverterStruck?: string;
+  batteryStruck?: string;
+  // Set when this stop holds only the items an earlier trip left pending: that trip's date.
+  pendingFrom?: string;
   etaDate: string;
   etaTime: string;
   installDate: string;
@@ -56,6 +67,9 @@ export type DeliveryCustomer = {
 
 export type DeliveryRunPayload = {
   id: string;
+  status: "proposed" | "arranged";
+  // Made by hand (not synced from the Google Sheet): its date can move and customers can be added.
+  manual: boolean;
   name: string;
   deliveryDate: string;
   departureTime: string;
@@ -72,6 +86,15 @@ export type DeliveryRunPayload = {
   order: number | null;
   totalPanels: number;
   customers: DeliveryCustomer[];
+};
+
+export type DeliveryAssignableJob = {
+  jobId: string;
+  name: string;
+  invoice: string;
+  address: string;
+  agent: string;
+  city: string;
 };
 
 type RawRun = {
@@ -92,7 +115,27 @@ type RawRun = {
   // What each stop carries on this trip (the delivery sheet's Panel / Inverter / Battery cells,
   // saved by the Scheduling system's sync): by job id. A battery-only stop has no panel or
   // inverter here even though its invoice has them.
-  stopItems?: Record<string, { panel?: string; inverter?: string; battery?: string }>;
+  stopItems?: Record<string, {
+    panel?: string;
+    inverter?: string;
+    battery?: string;
+    etaDate?: string;
+    etaTime?: string;
+    remark?: string;
+    address?: string;
+    customerName?: string;
+    agentName?: string;
+    phase?: string;
+    // This trip's own installation date from the sheet (col J), even when blank.
+    installDate?: string;
+    installTime?: string;
+    // Inverter / battery crossed out in the sheet (cancelled), shown struck through.
+    inverterStruck?: string;
+    batteryStruck?: string;
+    // Added with an earlier trip already on record: the earlier trip's date.
+    pendingFrom?: string;
+  }>;
+  manual?: boolean;
 };
 
 type RawGroup = {
@@ -105,16 +148,6 @@ type RawGroup = {
   supervisors?: string[];
   jobIds?: string[];
 };
-
-// Weeks from the past 12 to the next 4, as on the Installation Schedule tab.
-const DAYS_BACK = 84;
-const DAYS_AHEAD = 28;
-
-function shiftDate(isoDate: string, days: number): string {
-  const d = new Date(`${isoDate}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + days);
-  return d.toISOString().slice(0, 10);
-}
 
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
@@ -188,15 +221,9 @@ export async function GET(request: Request) {
     if (p.jobId && !placementByJobId.has(p.jobId)) placementByJobId.set(p.jobId, p);
   });
 
-  const today = malaysiaToday();
-  const from = shiftDate(today, -DAYS_BACK);
-  const to = shiftDate(today, DAYS_AHEAD);
-
-  const runs: DeliveryRunPayload[] = (state.deliveryRuns as RawRun[])
-    .filter((run) => {
-      const date = str(run.deliveryDate).slice(0, 10);
-      return Boolean(date) && date >= from && date <= to;
-    })
+  // Every dated run, as on the Scheduling system (no longer only 12 weeks back to 4 ahead).
+  const mapRuns = (rawRuns: RawRun[], status: DeliveryRunPayload["status"]): DeliveryRunPayload[] => rawRuns
+    .filter((run) => Boolean(str(run.deliveryDate).slice(0, 10)))
     .map((run) => {
       const deliveryDate = str(run.deliveryDate).slice(0, 10);
       const departureTime = str(run.departureTime) || "09:00";
@@ -214,22 +241,31 @@ export async function GET(request: Request) {
         const placement = placementByJobId.get(jobId);
         // The stop's own items when the Scheduling system has them for this trip, else the job's.
         const stopItem = run.stopItems?.[jobId];
-        const panel = stopItem ? str(stopItem.panel) : str(job.panelDetails) || str(job.powerOutput);
-        totalPanels += stopItem ? panelCount({}, panel) : panelCount(job, panel);
+        // The invoice's panel line when the trip has none of its own, read the same way as the
+        // Scheduling system's Panel column.
+        const panel = stopItem?.panel !== undefined ? str(stopItem.panel) : formatPanelDisplay(job as unknown as InstallationJob);
+        totalPanels += panelCount(job, panel);
         const warehouseJob = isWarehouseJob(job);
         if (warehouseJob) anyWarehouseJob = true;
         const visits = Array.isArray(job.visits) ? (job.visits as { date?: string; time?: string }[]) : [];
-        const installDate = (
-          str(group?.installationDate) ||
-          str((placement as { date?: string } | undefined)?.date) ||
-          str(job.preferredInstallationDate) ||
-          str(job.installationDate) ||
-          str(visits[0]?.date)
-        ).slice(0, 10);
-        const installTime = installDate
-          ? str(visits.find((v) => v.date === installDate)?.time) ||
-            (str(job.preferredInstallationDate).slice(0, 10) === installDate ? str(job.preferredInstallationTime) : "")
-          : "";
+        // The sheet's own installation date for this trip comes first (even blank), as on the
+        // Scheduling system; otherwise the arranged group, the proposal, then the job.
+        const sheetInstall = stopItem?.installDate !== undefined;
+        const installDate = sheetInstall
+          ? str(stopItem?.installDate).slice(0, 10)
+          : (
+              str(group?.installationDate) ||
+              str((placement as { date?: string } | undefined)?.date) ||
+              str(job.preferredInstallationDate) ||
+              str(job.installationDate) ||
+              str(visits[0]?.date)
+            ).slice(0, 10);
+        const installTime = sheetInstall
+          ? str(stopItem?.installTime)
+          : installDate
+            ? str(visits.find((v) => v.date === installDate)?.time) ||
+              (str(job.preferredInstallationDate).slice(0, 10) === installDate ? str(job.preferredInstallationTime) : "")
+            : "";
         // Scheduling Team text and colour, worked out as on the dashboard.
         const jobTeams = Array.isArray(job.teams) ? (job.teams as { role?: string; teamName?: string }[]) : [];
         const installTeam = str(group?.installationTeam) || str(jobTeams.find((t) => t.role === "roof")?.teamName);
@@ -265,29 +301,40 @@ export async function GET(request: Request) {
         if (mainLabel) teamParts.push(mainLabel);
         if (installTeam) teamParts.push(`Installation Team: ${installTeam}`);
         if (wiringTeam) teamParts.push(`Wiring Team: ${wiringTeam}`);
-        const remark = cleanDeliveryStockRemark(str(job.stockDetails));
-        const name = str(job.customerName);
+        const remark = cleanDeliveryStockRemark(stopItem?.remark ?? str(job.stockDetails));
+        const name = stopItem?.customerName !== undefined ? str(stopItem.customerName) : str(job.customerName);
         customers.push({
           jobId,
           invoice: str(job.invoiceNumber),
-          name: str(job.customerName),
+          name,
           phone: str(job.customerPhone),
-          address: str(job.address),
-          agent: str(job.agentName).trim().toUpperCase(),
-          phase: phaseOf(job),
+          email: str(job.customerEmail),
+          seda: str(job.sedaApprovedDate)
+            ? str(job.sedaApprovedDate).slice(0, 10)
+            : isSedaApproved(str(job.sedaStatus))
+              ? "Approved"
+              : str(job.sedaStatus) || "Pending",
+          secondPaymentDate: str(job.secondPaymentDate).slice(0, 10),
+          paymentPercent: typeof job.paymentPercent === "number" ? job.paymentPercent : Number(job.paymentPercent) || 0,
+          address: stopItem?.address !== undefined ? str(stopItem.address) : str(job.address),
+          agent: stopItem?.agentName !== undefined ? str(stopItem.agentName) : str(job.agentName).trim().toUpperCase(),
+          phase: stopItem?.phase !== undefined ? str(stopItem.phase) : phaseOf(job),
           panel,
-          inverter: stopItem
+          inverter: stopItem?.inverter !== undefined
             ? str(stopItem.inverter)
             : str(job.inverterBattery).trim() ||
               str(job.derivedInverterModel) ||
               (str(job.inverter) === "Not available" ? "" : str(job.inverter)),
-          batteryText: stopItem
+          batteryText: stopItem?.battery !== undefined
             ? str(stopItem.battery)
             : str(job.battery) && str(job.battery) !== "Not available"
               ? str(job.battery)
               : "",
-          etaDate: str(job.arrivalDate) || deliveryDate,
-          etaTime: str(job.arrivalTime) || departureTime,
+          inverterStruck: str(stopItem?.inverterStruck) || undefined,
+          batteryStruck: str(stopItem?.batteryStruck) || undefined,
+          pendingFrom: str(stopItem?.pendingFrom) || undefined,
+          etaDate: stopItem?.etaDate !== undefined ? str(stopItem.etaDate) || deliveryDate : str(job.arrivalDate) || deliveryDate,
+          etaTime: stopItem?.etaDate !== undefined ? (str(stopItem.etaDate) ? str(stopItem.etaTime) : "") : str(job.arrivalTime) || departureTime,
           installDate,
           installTime,
           team: teamParts.join(", "),
@@ -296,12 +343,12 @@ export async function GET(request: Request) {
           installTeam: installTeam || (!group && placement ? `Team ${placement.team}` : ""),
           wiringTeam,
           supervisor,
-          etaDateSet: Boolean(str(job.arrivalDate)),
-          etaTimeSet: Boolean(str(job.arrivalTime)),
+          etaDateSet: stopItem?.etaDate !== undefined ? Boolean(str(stopItem.etaDate)) : Boolean(str(job.arrivalDate)),
+          etaTimeSet: stopItem?.etaDate !== undefined ? Boolean(str(stopItem.etaDate) && str(stopItem.etaTime)) : Boolean(str(job.arrivalTime)),
           teamClass,
           remark,
           atap: /\(ATAP\)/i.test(name),
-          battery: stopItem ? Boolean(str(stopItem.battery).trim()) : Boolean(str(job.battery)) && str(job.battery) !== "Not available",
+          battery: stopItem?.battery !== undefined ? Boolean(str(stopItem.battery).trim()) : Boolean(str(job.battery)) && str(job.battery) !== "Not available",
           ev: Boolean(str(job.evDetails)),
           om: /o\s*&\s*m/i.test(remark) || /o\s*&\s*m/i.test(str(job.installationRemarks)),
           kohKengKiat: /koh\s*keng\s*kiat/i.test(name),
@@ -319,6 +366,7 @@ export async function GET(request: Request) {
       const runStandard = runTeam !== null && STANDARD_TEAMS.includes(runTeam);
       return {
         id: str(run.id),
+        status,
         name: str(run.name),
         deliveryDate,
         departureTime,
@@ -329,6 +377,7 @@ export async function GET(request: Request) {
         deliveryTeam: str(run.deliveryTeam),
         plateNumber: str(run.plateNumber),
         isWarehouse: isWarehouseRun,
+        manual: typeof run.manual === "boolean" ? run.manual : !str(run.weekLabel) && !run.stopItems,
         teamClass: isWarehouseRun
           ? "rti-team-warehouse"
           : runStandard
@@ -347,5 +396,32 @@ export async function GET(request: Request) {
         a.name.localeCompare(b.name),
     );
 
-  return NextResponse.json({ runs });
+  const runs = [
+    ...mapRuns(state.proposedDeliveryRuns as RawRun[], "proposed"),
+    ...mapRuns(state.deliveryRuns as RawRun[], "arranged"),
+  ];
+
+  const assignableJobs: DeliveryAssignableJob[] = jobs.map((job) => ({
+    jobId: job.id,
+    name: job.customerName || "",
+    invoice: job.invoiceNumber || "",
+    address: job.address || "",
+    agent: job.agentName || "",
+    city: job.city || "",
+  }));
+
+  const warehouseOptions = (state.warehouses as { name?: unknown }[])
+    .map((warehouse) => (typeof warehouse?.name === "string" ? warehouse.name : ""))
+    .filter(Boolean);
+  // The full warehouse list, for the Warehouses table under the schedule.
+  const warehouses = (state.warehouses as Record<string, unknown>[])
+    .filter((warehouse) => warehouse && typeof warehouse === "object")
+    .map((warehouse) => ({
+      id: str(warehouse.id),
+      name: str(warehouse.name),
+      city: str(warehouse.city),
+      address: str(warehouse.address),
+    }));
+  const lastScheduleSync = str((state as Record<string, unknown>).lastScheduleSync) || null;
+  return NextResponse.json({ runs, assignableJobs, warehouseOptions, warehouses, lastScheduleSync });
 }

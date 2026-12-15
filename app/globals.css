@@ -2977,6 +2977,48 @@ tr.needs-reschedule-date.selected td {
 .delivery-schedule-table .rti-col-inst-date { width: 140px; }
 .delivery-schedule-table .rti-col-remark { width: 250px; min-width: 220px; }
 
+/* Inventory's desktop Project Team schedule fits the viewport without a
+   horizontal scrollbar. Keep the wider fixed-width layout on phones/tablets. */
+@media (min-width: 1024px) {
+  .delivery-schedule-table {
+    overflow-x: hidden;
+  }
+
+  .delivery-schedule-table table {
+    width: 100%;
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .delivery-schedule-table .rti-col-date { width: 7%; }
+  .delivery-schedule-table .rti-col-customer { width: 11%; min-width: 0; }
+  .delivery-schedule-table .rti-col-address { width: 11%; }
+  .delivery-schedule-table .rti-col-agent { width: 5%; }
+  .delivery-schedule-table .rti-col-phase { width: 4%; }
+  .delivery-schedule-table .rti-col-panel { width: 8%; }
+  .delivery-schedule-table .rti-col-inverter { width: 11%; min-width: 0; }
+  .delivery-schedule-table .rti-col-battery { width: 9%; min-width: 0; }
+  .delivery-schedule-table .rti-col-eta { width: 8%; }
+  .delivery-schedule-table .rti-col-inst-date { width: 9%; }
+  .delivery-schedule-table .rti-col-scheduling-team { width: 7%; }
+  .delivery-schedule-table .rti-col-remark { width: 10%; min-width: 0; }
+
+  .delivery-schedule-table th,
+  .delivery-schedule-table td {
+    padding-right: 5px;
+    padding-left: 5px;
+    overflow-wrap: anywhere;
+  }
+
+  .delivery-schedule-table .rti-customer-wrap,
+  .delivery-schedule-table .rti-name,
+  .delivery-schedule-table .rti-invoice {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* Delivery Schedule: Header text in black */
 .delivery-schedule-table thead th {
   color: #000000 !important;
@@ -7823,6 +7865,86 @@ tbody tr:nth-child(2) .rti-customer-popover::after,
   min-width: 1500px;
 }
 
+/* Delivery Schedule (Scheduling system and Inventory) on a desktop screen: the table fills the
+   page with no sideways scroll. Beats the 1500px / 1720px floors above; the columns are the same
+   split as Inventory's (Remark gets the most room), and the text is a touch smaller so values fit
+   their columns. Phones and tablets keep the wide, scrolling layout. */
+@media (min-width: 1024px) {
+  .rti-team.delivery-schedule-table {
+    overflow-x: hidden;
+  }
+
+  .rti-team.delivery-schedule-table table {
+    width: 100%;
+    min-width: 0;
+    table-layout: fixed;
+    font-size: 11px;
+  }
+
+  .rti-team.delivery-schedule-table .rti-col-date { width: 7%; }
+  .rti-team.delivery-schedule-table .rti-col-customer { width: 10%; min-width: 0; }
+  .rti-team.delivery-schedule-table .rti-col-address { width: 10%; }
+  .rti-team.delivery-schedule-table .rti-col-agent { width: 5%; }
+  .rti-team.delivery-schedule-table .rti-col-phase { width: 4%; }
+  .rti-team.delivery-schedule-table .rti-col-panel { width: 7%; min-width: 0; }
+  .rti-team.delivery-schedule-table .rti-col-inverter { width: 10%; min-width: 0; }
+  .rti-team.delivery-schedule-table .rti-col-battery { width: 8%; min-width: 0; }
+  .rti-team.delivery-schedule-table .rti-col-eta { width: 9%; }
+  .rti-team.delivery-schedule-table .rti-col-inst-date { width: 9%; }
+  .rti-team.delivery-schedule-table .rti-col-scheduling-team { width: 6%; min-width: 0; }
+  .rti-team.delivery-schedule-table .rti-col-remark { width: 15%; min-width: 0; }
+
+  .rti-team.delivery-schedule-table th,
+  .rti-team.delivery-schedule-table td {
+    padding-left: 5px;
+    padding-right: 5px;
+    overflow-wrap: anywhere;
+    font-size: 11px;
+  }
+
+  .rti-team.delivery-schedule-table tr.schedule-column-headers th {
+    overflow-wrap: normal;
+    word-break: normal;
+    white-space: normal;
+    letter-spacing: 0;
+  }
+
+  .rti-team.delivery-schedule-table td.rti-remark-cell {
+    min-width: 0;
+  }
+
+  .rti-team.delivery-schedule-table td input,
+  .rti-team.delivery-schedule-table td select,
+  .rti-team.delivery-schedule-table td textarea {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 11px;
+  }
+
+  /* ETA: the date and time fields shrink to the column instead of spilling into the next one. */
+  .rti-team.delivery-schedule-table .rti-eta-container {
+    min-width: 0;
+  }
+
+  .rti-team.delivery-schedule-table .rti-eta-box {
+    display: flex;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .rti-team.delivery-schedule-table .rti-eta-box .rti-eta-input {
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .rti-team.delivery-schedule-table .rti-eta-box input[type="date"]::-webkit-calendar-picker-indicator {
+    margin: 0;
+    padding: 0;
+    width: 10px;
+  }
+}
+
 .rti-week-tab {
   display: grid;
   gap: 1px;
@@ -10104,3 +10226,37 @@ tr.schedule-band.rti-team-warehouse .rti-total-pcs-tag {
 .customer-search-list::-webkit-scrollbar {
   display: none;
 }
+
+/* ↑/↓ on Propose Delivery (Scheduling and Inventory): move a customer to the table above or below. */
+.rti-move-stop-buttons {
+  display: inline-flex;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+.rti-move-stop-buttons button {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--line, #dedbd9);
+  border-radius: 5px;
+  background: #fff;
+  color: #1e293b;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.rti-move-stop-buttons button:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #2563eb;
+}
+.rti-move-stop-buttons button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* The ↑/↓ column before Slot on Propose Delivery: narrow, buttons stacked. */
+.delivery-schedule-table col.rti-col-move { width: 34px; }
+.delivery-schedule-table th.rti-th-move { padding-left: 2px; padding-right: 2px; font-size: 10px; }
+.delivery-schedule-table td.rti-move-cell { padding: 4px 2px; text-align: center; vertical-align: middle; }
+.delivery-schedule-table td.rti-move-cell .rti-move-stop-buttons { flex-direction: column; align-items: center; gap: 3px; margin-top: 0; }

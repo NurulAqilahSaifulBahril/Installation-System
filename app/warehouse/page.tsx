@@ -18,7 +18,7 @@ import { TrainingVideo } from "./TrainingVideo";
 const SHOW_LORRY_TIMELINE = false;
 import { PvDrawingImage } from "./PvDrawingImage";
 import { DateNav } from "./DateNav";
-import { Calendar, Clock3, MapPin } from "lucide-react";
+import { Calendar, Clock3, MapPin, Pin, PinOff, Plus, Truck, Trash2 } from "lucide-react";
 import { classifyInvoiceLines, parseCountedItem } from "./invoice-lines";
 import { estimateMounting, ROOF_OPTIONS, type MountingSystemId, type Orientation, type RoofType } from "./mounting-estimate";
 import { FormEvent, Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type SetStateAction } from "react";
@@ -11843,6 +11843,28 @@ function arrLong(iso: string) {
   return `${arrShort(iso)} ${arrParts(iso).y}`;
 }
 
+// "016-512 3456" from any phone format (as the Scheduling system's pop-up).
+function deliveryPhone(value: string): string {
+  const digits = value.replace(/\D/g, "");
+  if (!digits) return "";
+  const local = digits.startsWith("60") ? `0${digits.slice(2)}` : digits;
+  return local.length >= 9 ? `${local.slice(0, 3)}-${local.slice(3, 6)} ${local.slice(6)}` : value;
+}
+
+// "16 Dec" (as the Scheduling system's pop-up).
+function deliveryShortDate(iso: string): string {
+  if (!iso) return "";
+  const date = new Date(`${iso.slice(0, 10)}T00:00:00`);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleDateString("en-MY", { day: "numeric", month: "short" });
+}
+
+// A date `days` later (or earlier, negative), as YYYY-MM-DD.
+function addWeekDays(iso: string, days: number): string {
+  const date = new Date(`${iso}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
 function arrMonday(iso: string): string {
   const { y, m, d } = arrParts(iso);
   const date = new Date(Date.UTC(y, m - 1, d));
@@ -11862,11 +11884,28 @@ function arrWeekLabel(mondayIso: string) {
 // (/api/warehouse/delivery; only when signed in)
 // ---------------------------------------------------------------------------
 
+type DeliveryWarehouse = { id: string; name: string; city: string; address: string };
+
+type DeliveryApiData = {
+  runs?: DeliveryRunPayload[];
+  assignableJobs?: DeliveryAssignableJob[];
+  warehouseOptions?: string[];
+  warehouses?: DeliveryWarehouse[];
+  lastScheduleSync?: string | null;
+};
+
 type DeliveryCustomerPayload = {
   jobId: string;
   invoice: string;
   name: string;
   phone: string;
+  email?: string;
+  seda?: string;
+  secondPaymentDate?: string;
+  paymentPercent?: number;
+  inverterStruck?: string;
+  batteryStruck?: string;
+  pendingFrom?: string;
   address: string;
   agent: string;
   phase: string;
@@ -11900,7 +11939,11 @@ type DeliveryCustomerPayload = {
 
 type DeliveryRunPayload = {
   id: string;
+  status: "proposed" | "arranged";
+  // Made by hand, not synced from the Google Sheet (its date can move, customers can be added).
+  manual?: boolean;
   name: string;
+  deliveryTeam: string;
   deliveryDate: string;
   departureTime: string;
   weekLabel: string;
@@ -11914,6 +11957,29 @@ type DeliveryRunPayload = {
   order: number | null;
   totalPanels: number;
   customers: DeliveryCustomerPayload[];
+};
+
+type DeliveryAssignableJob = {
+  jobId: string;
+  name: string;
+  invoice: string;
+  address: string;
+  agent: string;
+  city: string;
+};
+
+type ProposedRunMutation = {
+  fields?: Record<string, string>;
+  addJobId?: string;
+  removeJobId?: string;
+  swapJobId?: { from: string; to: string };
+  stopItem?: { jobId: string; values: Record<string, string>; base?: { panel: string; inverter: string; battery: string } };
+  deleteRun?: boolean;
+  // ↑/↓: move a customer to another proposed run, at its start or end.
+  moveJobId?: string;
+  toRunId?: string;
+  position?: "start" | "end";
+  newTable?: "before" | "after";
 };
 
 // Same wording as the dashboard's delivery week bar: the run's own date decides the Mon–Sat
@@ -11947,66 +12013,319 @@ function titleWords(value: string): string {
     .replace(/(^|[\s(/'-])\p{L}/gu, (letter) => letter.toLocaleUpperCase("en-MY"));
 }
 
-function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs?: React.ReactNode }) {
-  const weeks = useMemo(() => Array.from(new Set(runs.map((r) => arrMonday(r.deliveryDate)))).sort(), [runs]);
+// The Scheduling system's compact customer search for a delivery run: closed until typed in,
+// matches name, invoice, city or address, Enter picks the first match, Escape closes.
+function RunCustomerSearch({
+  jobs,
+  currentJobIds,
+  onSelect,
+}: {
+  jobs: DeliveryAssignableJob[];
+  currentJobIds: string[];
+  onSelect: (jobId: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const filtered = useMemo(() => {
+    const q = query.toLowerCase().trim();
+    const current = new Set(currentJobIds);
+    return jobs.filter(
+      (job) => !current.has(job.jobId) && (!q || `${job.name} ${job.invoice} ${job.city} ${job.address}`.toLowerCase().includes(q)),
+    );
+  }, [jobs, currentJobIds, query]);
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (boxRef.current && !boxRef.current.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+  const pick = (jobId: string) => {
+    onSelect(jobId);
+    setQuery("");
+    setOpen(false);
+  };
+  return (
+    <div ref={boxRef} style={{ position: "relative", display: "inline-block" }}>
+      <input
+        type="text"
+        aria-label="Customer"
+        placeholder="Type customer name…"
+        value={query}
+        style={{ width: 170, padding: "4px 8px", borderRadius: 4, border: "1px solid var(--line, #deded9)", background: "var(--surface, #fff)", textAlign: "left" }}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          setOpen(true);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && query.trim() && filtered.length > 0) pick(filtered[0].jobId);
+          else if (event.key === "Escape") setOpen(false);
+        }}
+      />
+      {open && query.trim() && (
+        <div
+          role="listbox"
+          style={{ position: "absolute", top: "calc(100% + 4px)", left: 0, zIndex: 30, width: 340, maxHeight: 280, overflowY: "auto", background: "var(--surface, #fff)", border: "1px solid var(--line, #deded9)", borderRadius: 6, boxShadow: "0 8px 24px rgba(0,0,0,0.12)", textAlign: "left" }}
+        >
+          {filtered.length === 0 ? (
+            <div style={{ padding: "8px 10px", color: "var(--muted, #64748b)" }}>No customer found matching &quot;{query.trim()}&quot;</div>
+          ) : (
+            filtered.slice(0, 30).map((job) => (
+              <button
+                key={job.jobId}
+                type="button"
+                role="option"
+                aria-selected={false}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => pick(job.jobId)}
+                style={{ display: "flex", justifyContent: "space-between", gap: 8, width: "100%", padding: "6px 10px", border: 0, borderBottom: "1px solid var(--line, #eee)", background: "transparent", cursor: "pointer", textAlign: "left" }}
+              >
+                <span>
+                  <strong>{job.name || "Unnamed customer"}</strong> · {job.city || job.address || "No area"}
+                </span>
+                {job.invoice && <em style={{ color: "var(--muted, #64748b)", whiteSpace: "nowrap" }}>{job.invoice}</em>}
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeliveryScheduleView({
+  runs: allRuns,
+  tabs,
+  syncAction,
+  onCreateProposedRun,
+  assignableJobs,
+  warehouseOptions,
+  onUpdateProposedRun,
+  creatingRun,
+  newRunId,
+  warehouses,
+  onSaveWarehouses,
+  lastScheduleSync,
+  onSyncGoogleSheet,
+  syncingSheet,
+}: {
+  runs: DeliveryRunPayload[];
+  tabs?: React.ReactNode;
+  syncAction?: React.ReactNode;
+  onCreateProposedRun: (deliveryDate: string) => void;
+  assignableJobs: DeliveryAssignableJob[];
+  warehouseOptions: string[];
+  onUpdateProposedRun: (runId: string, mutation: ProposedRunMutation) => void;
+  creatingRun: boolean;
+  newRunId?: string | null;
+  warehouses: DeliveryWarehouse[];
+  onSaveWarehouses: (list: DeliveryWarehouse[], rename?: { from: string; to: string }) => void;
+  lastScheduleSync: string | null;
+  onSyncGoogleSheet: () => void;
+  syncingSheet: boolean;
+}) {
+  // Delivery Schedule opens on Propose Delivery (as in the Scheduling system).
+  const [status, setStatus] = useState<"proposed" | "arranged">("proposed");
+  // Arranged Delivery shows only runs with customers on them (as the Scheduling system): an empty
+  // run (a proposed run that moved over with nobody on it) is left off.
+  const runs = useMemo(
+    () => allRuns.filter((run) => run.status === status && (status !== "arranged" || run.customers.length > 0)),
+    [allRuns, status],
+  );
   const todayWeek = arrMonday(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kuala_Lumpur" }));
-  const [weekIndex, setWeekIndex] = useState<number | null>(null);
-  const index =
-    weekIndex ?? Math.max(0, weeks.includes(todayWeek) ? weeks.indexOf(todayWeek) : weeks.length - 1);
-  const week = weeks[index];
+  const nextProposedWeek = new Date(Date.parse(`${todayWeek}T00:00:00Z`) + 7 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  // Weeks with runs, plus this week (and next week on Propose Delivery), as on the Scheduling
+  // system. Propose opens on next week; Arranged on the latest week that has runs. "all" = All Weeks.
+  const runWeeks = useMemo(() => Array.from(new Set(runs.map((r) => arrMonday(r.deliveryDate)))).sort(), [runs]);
+  const latestWeek = runWeeks[runWeeks.length - 1] ?? todayWeek;
+  const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
+  const week = selectedWeek ?? (status === "proposed" ? nextProposedWeek : latestWeek);
+  const weeks = useMemo(() => {
+    const values = new Set([...runWeeks, todayWeek]);
+    if (status === "proposed") values.add(nextProposedWeek);
+    if (week !== "all") values.add(week);
+    return Array.from(values).sort();
+  }, [runWeeks, todayWeek, status, nextProposedWeek, week]);
+  const index = weeks.indexOf(week);
+  const stepWeek = (step: 1 | -1) => {
+    if (week === "all") {
+      setSelectedWeek(latestWeek);
+      return;
+    }
+    const next = weeks[index + step];
+    setSelectedWeek(next ?? addWeekDays(week, step * 7));
+  };
+  // Pinned weeks lead the list (All Weeks and searches); kept on this screen only, as there.
+  const [pinnedWeeks, setPinnedWeeks] = useState<Set<string>>(new Set());
+  // ↑/↓ on Propose Delivery: the tables of the same week, in the order they are shown. A customer
+  // moves to the table above (at its end) or below (at its start) and takes its slot date and time.
+  const weekTables = (run: DeliveryRunPayload) => {
+    const week = arrMonday(run.deliveryDate);
+    return runs
+      .filter((item) => arrMonday(item.deliveryDate) === week)
+      .sort((a, b) => (newRunId && a.id === newRunId ? -1 : newRunId && b.id === newRunId ? 1 : 0));
+  };
+  const moveToTable = (run: DeliveryRunPayload, jobId: string, step: -1 | 1) => {
+    const tables = weekTables(run);
+    const target = tables[tables.findIndex((item) => item.id === run.id) + step];
+    // On the week's end table: a new table with the same slot is added beyond it.
+    if (!target) {
+      onUpdateProposedRun(run.id, { moveJobId: jobId, toRunId: "new", newTable: step === 1 ? "after" : "before" });
+      return;
+    }
+    onUpdateProposedRun(run.id, { moveJobId: jobId, toRunId: target.id, position: step === 1 ? "start" : "end" });
+  };
+
+  const togglePinnedWeek = (weekKey: string) =>
+    setPinnedWeeks((prev) => {
+      const next = new Set(prev);
+      if (next.has(weekKey)) next.delete(weekKey);
+      else next.add(weekKey);
+      return next;
+    });
   const [nameQuery, setNameQuery] = useState("");
   const query = nameQuery.trim().toLowerCase();
 
-  // No search: the chosen week. Searching: every week, only the matching customers.
+  // No search: the chosen week. Searching: every week, only the matching customers (name,
+  // invoice, address or site supervisor, as the Scheduling system's Customer search).
   const matches = (c: DeliveryCustomerPayload) =>
-    c.name.toLowerCase().includes(query) || c.invoice.toLowerCase().includes(query);
-  const shown = query
-    ? runs
-        .map((r) => ({ ...r, customers: r.customers.filter(matches) }))
-        .filter((r) => r.customers.length > 0)
-    : runs.filter((r) => arrMonday(r.deliveryDate) === week);
+    `${c.name} ${c.invoice} ${c.address} ${c.supervisor}`.toLowerCase().includes(query);
+  const shown = (
+    query
+      ? runs
+          .map((r) => ({ ...r, customers: r.customers.filter(matches) }))
+          .filter((r) => r.customers.length > 0)
+      : week === "all"
+        ? runs
+        : runs.filter((r) => arrMonday(r.deliveryDate) === week)
+  )
+    .slice()
+    .sort((a, b) => {
+      // The run just created first (as on the Scheduling system), then pinned weeks.
+      if (newRunId && a.id === newRunId) return -1;
+      if (newRunId && b.id === newRunId) return 1;
+      return Number(pinnedWeeks.has(arrMonday(b.deliveryDate))) - Number(pinnedWeeks.has(arrMonday(a.deliveryDate)));
+    });
   const matchCount = shown.reduce((n, r) => n + r.customers.length, 0);
+  // Editing works as on the Scheduling system's Delivery Schedule:
+  // - Propose Delivery: every field; customers can be added and removed, runs deleted.
+  // - Arranged Delivery: the run's PIC / plate / contact / warehouse / time, and each stop's
+  //   Panel, Inverter, Battery, ETA and Remark; the customer, address, agent and phase come
+  //   from the job. Only runs made by hand can change date or take more customers.
+  const isPropose = status === "proposed";
+  const canEdit = true;
+  // No data: a dash on Arranged Delivery, left blank on Propose Delivery (as the Scheduling system).
+  const dash = (value: string) => value || (isPropose ? "" : "–");
+  const saveRunFields = (runId: string, fields: Record<string, string>) =>
+    onUpdateProposedRun(runId, { fields });
+  const saveStopItem = (runId: string, c: DeliveryCustomerPayload, field: string, value: string) =>
+    onUpdateProposedRun(runId, {
+      stopItem: { jobId: c.jobId, values: { [field]: value }, base: { panel: c.panel, inverter: c.inverter, battery: c.batteryText ?? "" } },
+    });
 
   return (
-    <section className={styles.screen} aria-labelledby="warehouse-delivery">
-      <div className={styles.arrHeader}>
-        <div>
-          <h1 id="warehouse-delivery">Project Team</h1>
-          <p className={styles.kicker}>Details are from Project Team</p>
-        </div>
-        <div className={styles.arrNav}>
-          <DateNav
-            value={weeks[index] ?? ""}
-            onPick={(day) => {
-              const monday = arrMonday(day);
-              let pick = 0;
-              weeks.forEach((w, i) => {
-                if (w <= monday) pick = i;
-              });
-              setWeekIndex(pick);
-            }}
-            onPrev={() => setWeekIndex(index - 1)}
-            onNext={() => setWeekIndex(index + 1)}
-            prevDisabled={index <= 0}
-            nextDisabled={index >= weeks.length - 1}
-            prevLabel="Previous week"
-            nextLabel="Next week"
-            pickLabel={weeks[index] ? `Week ${arrWeekLabel(weeks[index])} · pick a day` : "Pick a day"}
-          />
-        </div>
-      </div>
+    <section className={`${styles.screen} ${styles.deliveryScheduleScreen}`} aria-label="Project Team">
       {/* Tabs on the left, Sync on the right, across the full width */}
       <div style={{ margin: "-4px 0 12px" }}>{tabs}</div>
 
-      <div style={{ display: "flex", justifyContent: "flex-end", margin: "0 0 12px" }}>
-        <input
-          type="search"
-          className={styles.searchCompact}
-          placeholder="Search customer name"
-          aria-label="Search customer name"
-          value={nameQuery}
-          onChange={(e) => setNameQuery(e.target.value)}
-        />
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", margin: "0 0 12px" }}>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 16 }}>{isPropose ? "Propose Delivery" : "Arranged Delivery"}</h2>
+          <p className={styles.note} style={{ margin: "2px 0 0" }}>
+            {isPropose
+              ? "Next week's Propose to Install customers. A run moves to Arranged Delivery when its week starts."
+              : "Group customer materials into warehouse delivery routes."}
+          </p>
+        </div>
+        <div className={styles.projectTeamSync}>{syncAction}</div>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", margin: "0 0 12px" }}>
+        <div className={styles.arrNav}>
+          <button type="button" className={styles.btnActionGhost} onClick={() => stepWeek(-1)} disabled={week !== "all" && index <= 0} title="Previous week">
+            ‹ Previous
+          </button>
+          <select
+            className={styles.searchCompact}
+            value={week}
+            onChange={(event) => setSelectedWeek(event.target.value)}
+            aria-label="Select week"
+          >
+            {weeks.map((w) => (
+              <option key={w} value={w}>
+                Week {arrWeekLabel(w)} {w === latestWeek ? "(Latest)" : ""}
+              </option>
+            ))}
+            <option value="all">All Weeks</option>
+          </select>
+          <button type="button" className={styles.btnActionGhost} onClick={() => stepWeek(1)} disabled={week !== "all" && index >= weeks.length - 1} title="Next week">
+            Next ›
+          </button>
+          {status === "arranged" && (
+            <button
+              type="button"
+              className={styles.btnActionGhost}
+              onClick={onSyncGoogleSheet}
+              disabled={syncingSheet}
+              title={
+                lastScheduleSync
+                  ? `Last synced with Google Sheet: ${arrLong(lastScheduleSync.slice(0, 10))} ${lastScheduleSync.slice(11, 16)}`
+                  : "Pull latest delivery and installation schedule from Google Sheet"
+              }
+            >
+              {syncingSheet ? "Syncing Sheet…" : "Sync Google Sheet"}
+            </button>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "flex-end", gap: 8, flexWrap: "wrap" }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", color: "var(--muted, #64748b)" }}>
+            Delivery Status
+            <select
+              className={styles.searchCompact}
+              value={isPropose ? "propose" : "arranged"}
+              onChange={(event) => {
+                setStatus(event.target.value === "propose" ? "proposed" : "arranged");
+                setSelectedWeek(null);
+              }}
+              style={{ textTransform: "none", fontWeight: 600, letterSpacing: 0 }}
+            >
+              <option value="propose">Propose Delivery</option>
+              <option value="arranged">Arranged Delivery</option>
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 10, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", color: "var(--muted, #64748b)" }}>
+            Customer
+            <input
+              type="search"
+              className={styles.searchCompact}
+              placeholder="Search customer, invoice, address, site supervisor…"
+              aria-label="Search customer"
+              value={nameQuery}
+              onChange={(e) => setNameQuery(e.target.value)}
+              style={{ textTransform: "none", fontWeight: 400, letterSpacing: 0, minWidth: 260 }}
+            />
+          </label>
+          {status === "proposed" && (
+            <button
+              type="button"
+              className={styles.createDeliveryRunButton}
+              onClick={() => {
+                // All Weeks: today, as on the Scheduling system.
+                onCreateProposedRun(week === "all" ? new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kuala_Lumpur" }) : week);
+              }}
+              disabled={creatingRun}
+              aria-label={creatingRun ? "Creating delivery run" : "Create delivery run"}
+              title={creatingRun ? "Creating delivery run…" : "Create delivery run"}
+            >
+              <Plus size={14} strokeWidth={2.5} aria-hidden="true" />
+              <Truck size={17} strokeWidth={2.2} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
       {query && (
@@ -12018,15 +12337,15 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
       )}
       {!query && shown.length === 0 ? (
         <p className={styles.note}>
-          No delivery run in this period{weeks[index] ? ` (week ${arrWeekLabel(weeks[index])})` : ""}.
+          No delivery run in this period{week !== "all" ? ` (week ${arrWeekLabel(week)})` : ""}.
         </p>
       ) : (
-        // The dashboard's own Delivery Schedule table classes (globals.css), so the colours match
-        // exactly. Fields are read-only here.
+        // The dashboard's Delivery Schedule table classes, with proposed runs editable here.
         <div className="table-wrap rti-team unified-team-table delivery-schedule-table">
           <table>
             <colgroup>
               {/* Same columns, in the same order, as the Scheduling system's Delivery Schedule */}
+              {isPropose && <col className="rti-col-move" />}
               <col className="rti-col-date" />
               <col className="rti-col-customer" />
               <col className="rti-col-address" />
@@ -12046,10 +12365,20 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                   <tr
                     className={`schedule-band rti-team-band rti-team-band-sub ${run.teamClass}${
                       run.isWarehouse ? " is-warehouse-sub" : ""
-                    }`}
+                    }${pinnedWeeks.has(arrMonday(run.deliveryDate)) ? " is-pinned" : ""}`}
                   >
-                    <th colSpan={12} scope="colgroup">
+                    <th colSpan={isPropose ? 13 : 12} scope="colgroup">
                       <div className="schedule-band-sub-content">
+                        <button
+                          type="button"
+                          className="schedule-band-pin"
+                          aria-pressed={pinnedWeeks.has(arrMonday(run.deliveryDate))}
+                          aria-label={`${pinnedWeeks.has(arrMonday(run.deliveryDate)) ? "Unpin" : "Pin"} ${deliveryWeekLabel(run.weekLabel, run.deliveryDate)}`}
+                          title={pinnedWeeks.has(arrMonday(run.deliveryDate)) ? "Unpin this week" : "Pin this week to the top"}
+                          onClick={() => togglePinnedWeek(arrMonday(run.deliveryDate))}
+                        >
+                          {pinnedWeeks.has(arrMonday(run.deliveryDate)) ? <PinOff size={14} /> : <Pin size={14} />}
+                        </button>
                         <span className="schedule-band-week">{deliveryWeekLabel(run.weekLabel, run.deliveryDate)}</span>
                       </div>
                     </th>
@@ -12059,25 +12388,52 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                       run.isWarehouse ? " is-warehouse-main" : ""
                     }`}
                   >
-                    <th colSpan={12} scope="colgroup">
+                    <th colSpan={isPropose ? 13 : 12} scope="colgroup">
                       <div className="rti-team-header-main">
+                        {status === "proposed" && (
+                          <button
+                            type="button"
+                            className="rti-run-delete-btn"
+                            title="Delete delivery run"
+                            aria-label={`Delete delivery run ${arrLong(run.deliveryDate)}`}
+                            onClick={() => {
+                              const label = [run.deliveryDate ? arrLong(run.deliveryDate) : "", run.deliveryTeam || run.name].filter(Boolean).join(" · ");
+                              const count = run.customers.length;
+                              const message =
+                                `Delete this delivery run${label ? ` (${label})` : ""}` +
+                                (count ? ` and its ${count} customer${count === 1 ? "" : "s"}?` : "?");
+                              if (window.confirm(message)) onUpdateProposedRun(run.id, { deleteRun: true });
+                            }}
+                          >
+                            <Trash2 size={14} /> <span>Delete</span>
+                          </button>
+                        )}
                         <div className="rti-crew-grid">
                           <div className="rti-crew-col">
                             <span className="rti-crew-label">Delivery PIC</span>
-                            <input type="text" readOnly className="rti-crew-input rti-crew-input-borderless" value={run.deliveryPic} aria-label="Delivery PIC" />
+                            <input type="text" readOnly={!canEdit} className="rti-crew-input rti-crew-input-borderless" defaultValue={run.deliveryPic} key={`delivery-pic-${run.id}-${run.deliveryPic}`} placeholder="e.g. Khairul" aria-label="Delivery PIC" onBlur={(event) => canEdit && event.currentTarget.value !== run.deliveryPic && saveRunFields(run.id, { deliveryPic: event.currentTarget.value })} />
                           </div>
                           {/* After Delivery PIC, as on the Scheduling system's Delivery Schedule */}
                           <div className="rti-crew-col">
                             <span className="rti-crew-label">Plate No.</span>
-                            <input type="text" readOnly className="rti-crew-input rti-crew-input-borderless" value={run.plateNumber ?? ""} aria-label="Plate No." />
+                            <input type="text" readOnly={!canEdit} className="rti-crew-input rti-crew-input-borderless" defaultValue={run.plateNumber ?? ""} key={`plate-${run.id}-${run.plateNumber}`} placeholder="e.g. JVA 390" aria-label="Plate No." onBlur={(event) => canEdit && event.currentTarget.value !== (run.plateNumber ?? "") && saveRunFields(run.id, { plateNumber: event.currentTarget.value })} />
                           </div>
                           <div className="rti-crew-col">
                             <span className="rti-crew-label">Contact Number</span>
-                            <input type="text" readOnly className="rti-crew-input rti-crew-input-borderless" value={run.contactNumber} aria-label="Contact Number" />
+                            <input type="tel" readOnly={!canEdit} className="rti-crew-input rti-crew-input-borderless" defaultValue={run.contactNumber} key={`contact-${run.id}-${run.contactNumber}`} placeholder="e.g. 012-3456789" aria-label="Contact Number" onBlur={(event) => canEdit && event.currentTarget.value !== run.contactNumber && saveRunFields(run.id, { contactNumber: event.currentTarget.value })} />
                           </div>
                           <div className="rti-crew-col">
                             <span className="rti-crew-label">Warehouse</span>
-                            <input type="text" readOnly className="rti-crew-input rti-crew-input-borderless" value={run.warehouse} aria-label="Warehouse" />
+                            {/* As on the Scheduling system: the run's own warehouse stays on the list even
+                                when it is not one of the saved warehouses. */}
+                            <select className="rti-crew-input rti-crew-input-borderless" value={run.warehouse} aria-label="Warehouse" onChange={(event) => saveRunFields(run.id, { warehouse: event.currentTarget.value })}>
+                              <option value="">Select warehouse</option>
+                              <option value="Warehouse Transfer">Warehouse Transfer</option>
+                              {(run.warehouse && run.warehouse !== "Warehouse Transfer" && !warehouseOptions.includes(run.warehouse)
+                                ? [run.warehouse, ...warehouseOptions]
+                                : warehouseOptions
+                              ).map((warehouse) => <option key={warehouse} value={warehouse}>{warehouse}</option>)}
+                            </select>
                           </div>
                         </div>
                         <div className="rti-run-actions">
@@ -12089,10 +12445,11 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                     </th>
                   </tr>
                   <tr className={`schedule-column-headers${run.isWarehouse ? " is-warehouse-headers" : ""}`}>
-                    <th>Slot</th>
-                    <th>Customer</th>
-                    <th>Address</th>
-                    <th>Agent</th>
+                    {isPropose && <th className="rti-th-move" title="Move a customer to the table above or below">Move</th>}
+                    <th className="rti-th-left">Slot</th>
+                    <th className="rti-th-left">Customer</th>
+                    <th className="rti-th-left">Address</th>
+                    <th className="rti-th-left">Agent</th>
                     <th>Phase</th>
                     <th>Panel</th>
                     <th>Inverter</th>
@@ -12102,9 +12459,9 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                     <th>Scheduling Team</th>
                     <th>Remark</th>
                   </tr>
-                  {run.customers.length === 0 && (
+                  {run.customers.length === 0 && !(run.manual || isPropose) && (
                     <tr>
-                      <td colSpan={12} style={{ padding: "12px", textAlign: "center", color: "var(--muted, #64748b)", fontStyle: "italic", fontSize: "12px" }}>
+                      <td colSpan={isPropose ? 13 : 12} style={{ padding: "12px", textAlign: "center", color: "var(--muted, #64748b)", fontStyle: "italic", fontSize: "12px" }}>
                         No customers in this run yet.
                       </td>
                     </tr>
@@ -12113,38 +12470,132 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                     const warehouseRow = run.isWarehouse || c.isWarehouse;
                     const instTime = sheetClock(c.installTime);
                     return (
+                      <Fragment key={`${run.id}-${c.jobId}-${ci}`}>
                       <tr
-                        key={`${run.id}-${c.jobId}-${ci}`}
                         className={["rti-row", warehouseRow ? "is-warehouse-row" : "", c.kohKengKiat ? "is-koh-keng-kiat" : "", c.om ? "is-om" : ""]
                           .filter(Boolean)
                           .join(" ")}
                       >
+                        {/* ↑/↓, before Slot: move this customer to the table above or below; it takes that table's slot. */}
+                        {isPropose && (() => {
+                          const tables = weekTables(run);
+                          const at = tables.findIndex((item) => item.id === run.id);
+                          const above = at > 0 ? tables[at - 1] : null;
+                          const below = at >= 0 && at < tables.length - 1 ? tables[at + 1] : null;
+                          const slotOf = (item: DeliveryRunPayload) => `${arrLong(item.deliveryDate)} ${item.departureTime}`;
+                          return (
+                            <td className="rti-move-cell">
+                              <span className="rti-move-stop-buttons">
+                                <button
+                                  type="button"
+                                  title={above ? `Move to the table above (slot ${slotOf(above)})` : `Add a new table above (slot ${slotOf(run)}) and move there`}
+                                  aria-label={`Move ${c.name} to the table above`}
+                                  onClick={() => moveToTable(run, c.jobId, -1)}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  title={below ? `Move to the table below (slot ${slotOf(below)})` : `Add a new table below (slot ${slotOf(run)}) and move there`}
+                                  aria-label={`Move ${c.name} to the table below`}
+                                  onClick={() => moveToTable(run, c.jobId, 1)}
+                                >
+                                  ↓
+                                </button>
+                              </span>
+                            </td>
+                          );
+                        })()}
                         <td className="rti-date">
-                          <strong>{run.deliveryDate ? arrLong(run.deliveryDate) : "—"}</strong>
+                          {/* The date moves only on a run made by hand; a sheet run's date is the sheet's. */}
+                          <strong>{run.manual ? (
+                            <input type="date" defaultValue={run.deliveryDate} key={`date-${run.id}-${run.deliveryDate}`} aria-label="Delivery date for this run" onBlur={(event) => event.currentTarget.value && event.currentTarget.value !== run.deliveryDate && saveRunFields(run.id, { deliveryDate: event.currentTarget.value })} />
+                          ) : run.deliveryDate ? arrLong(run.deliveryDate) : dash("")}</strong>
                           <div className="rti-slot-time-wrap">
                             <Clock3 size={11} className="rti-slot-time-icon" aria-hidden="true" />
-                            <input type="text" readOnly className="rti-slot-time-input" value={run.departureTime} aria-label="Run departure time" />
+                            <input type="text" readOnly={!canEdit} className="rti-slot-time-input" defaultValue={run.departureTime} placeholder="09:00" key={`departure-${run.id}-${run.departureTime}`} aria-label="Run departure time" onBlur={(event) => canEdit && event.currentTarget.value !== run.departureTime && saveRunFields(run.id, { departureTime: event.currentTarget.value })} />
                           </div>
                         </td>
-                        <td>
+                        <td className="rti-customer-cell">
                           <div className="rti-customer-wrap">
-                            <span className={`rti-name${warehouseRow ? " rti-warehouse-name" : ""}`} title={c.phone ? `Phone: ${c.phone}` : undefined}>
-                              {warehouseRow ? c.name : titleWords(c.name.replace(/\(ATAP\)/gi, "").replace(/\s+/g, " "))}
-                            </span>
-                            {/* Phone on hover, as on the Scheduling system */}
+                            {/* Customer, Address, Agent and Phase: editable on Propose Delivery only. */}
+                            {isPropose ? (
+                              <input
+                                type="text"
+                                className={`rti-name${warehouseRow ? " rti-warehouse-name" : ""}`}
+                                defaultValue={c.name}
+                                key={`customer-${run.id}-${c.jobId}-${c.name}`}
+                                aria-label={`Customer name for ${c.name}`}
+                                title={c.phone ? `Phone: ${c.phone}` : undefined}
+                                onBlur={(event) => event.currentTarget.value !== c.name && saveStopItem(run.id, c, "customerName", event.currentTarget.value)}
+                              />
+                            ) : (
+                              <span className={`rti-name${warehouseRow ? " rti-warehouse-name" : ""}`} title={c.phone ? `Phone: ${c.phone}` : undefined}>
+                                {warehouseRow ? c.name : titleWords(c.name.replace(/\(ATAP\)/gi, "").replace(/\s+/g, " "))}
+                              </span>
+                            )}
+                            {/* On hover, as on the Scheduling system: phone, email, SEDA, 2nd payment, % paid */}
                             <div className="rti-customer-popover" role="tooltip">
                               <div className="rti-customer-popover-row">
                                 <span className="rti-customer-popover-label">Phone:</span>
-                                <span className="rti-customer-popover-val">{c.phone || "–"}</span>
+                                <span className="rti-customer-popover-val">{c.phone ? deliveryPhone(c.phone) : dash("–")}</span>
+                              </div>
+                              <div className="rti-customer-popover-row">
+                                <span className="rti-customer-popover-label">Email:</span>
+                                <span className="rti-customer-popover-val">{c.email || dash("–")}</span>
+                              </div>
+                              <div className="rti-customer-popover-row">
+                                <span className="rti-customer-popover-label">SEDA approved:</span>
+                                <span className="rti-customer-popover-val">
+                                  {/^\d{4}-\d{2}-\d{2}$/.test(c.seda ?? "") ? deliveryShortDate(c.seda ?? "") : c.seda || "Pending"}
+                                </span>
+                              </div>
+                              <div className="rti-customer-popover-row">
+                                <span className="rti-customer-popover-label">2nd payment:</span>
+                                <span className="rti-customer-popover-val">{deliveryShortDate(c.secondPaymentDate ?? "") || dash("–")}</span>
+                              </div>
+                              <div className="rti-customer-popover-row">
+                                <span className="rti-customer-popover-label">Payment status:</span>
+                                <span className="rti-customer-popover-val">{(c.paymentPercent ?? 0).toFixed(2)}% paid</span>
                               </div>
                             </div>
                             {c.invoice && <span className="rti-muted rti-invoice">{c.invoice}</span>}
+                            {c.pendingFrom && (
+                              <span
+                                className="rti-muted"
+                                style={{ fontSize: "11px" }}
+                                title="This customer already has an earlier delivery, so only the items still pending are filled in. Edit the Panel, Inverter or Battery cell if that is wrong."
+                              >
+                                Pending items only · earlier delivery {deliveryShortDate(c.pendingFrom)}
+                              </span>
+                            )}
                             {c.battery && <span className="rti-tag is-battery">Battery</span>}
                             {c.ev && <span className="rti-tag is-ev">EV</span>}
+                            {status === "proposed" && (
+                              <button type="button" className="rti-link rti-stop-remove-link" style={{ marginTop: "2px" }} title="Remove customer from this delivery run" onClick={() => {
+                                if (window.confirm(`Remove ${c.name} from this delivery run?`)) onUpdateProposedRun(run.id, { removeJobId: c.jobId });
+                              }}>Remove</button>
+                            )}
                           </div>
                         </td>
-                        <td>
-                          {c.address ? (
+                        <td className="rti-address-cell">
+                          {isPropose ? (
+                            <>
+                            <textarea className="rti-cell-textarea" rows={3} defaultValue={c.address} key={`address-${run.id}-${c.jobId}-${c.address}`} placeholder="Delivery address" aria-label={`Address for ${c.name}`} onBlur={(event) => event.currentTarget.value.trim() !== c.address && saveStopItem(run.id, c, "address", event.currentTarget.value.trim())} />
+                              {c.address && (
+                                <a
+                                  className="rti-link"
+                                  href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(c.address)}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title="Open address in Google Maps"
+                                  style={{ display: "inline-flex", alignItems: "center", gap: 2 }}
+                                >
+                                  <MapPin size={11} /> Map
+                                </a>
+                              )}
+                            </>
+                          ) : c.address ? (
                             <a
                               className={`rti-link rti-address${warehouseRow ? " rti-warehouse-address" : ""}`}
                               href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(c.address)}`}
@@ -12156,20 +12607,30 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                               {warehouseRow ? c.address : titleWords(c.address)}
                             </a>
                           ) : (
-                            <span className="run-field-readout is-empty">—</span>
+                            <span className="run-field-readout is-empty">{dash("")}</span>
                           )}
                         </td>
-                        <td className="rti-agent">{c.agent || "–"}</td>
-                        <td>{c.phase || "–"}</td>
-                        <td className="rti-edit-cell">
-                          <textarea className="rti-cell-textarea" rows={2} readOnly value={c.panel} aria-label={`Panel for ${c.name}`} />
+                        <td className="rti-agent">
+                          {isPropose ? (
+                            <input type="text" className="rti-cell-textarea" defaultValue={c.agent} key={`agent-${run.id}-${c.jobId}-${c.agent}`} aria-label={`Agent for ${c.name}`} onBlur={(event) => event.currentTarget.value !== c.agent && saveStopItem(run.id, c, "agentName", event.currentTarget.value)} />
+                          ) : dash(c.agent)}
+                        </td>
+                        <td>
+                          {isPropose ? (
+                            <input type="text" className="rti-cell-textarea" defaultValue={c.phase} key={`phase-${run.id}-${c.jobId}-${c.phase}`} aria-label={`Phase for ${c.name}`} onBlur={(event) => event.currentTarget.value !== c.phase && saveStopItem(run.id, c, "phase", event.currentTarget.value)} />
+                          ) : dash(c.phase)}
                         </td>
                         <td className="rti-edit-cell">
-                          <textarea className="rti-cell-textarea" rows={2} readOnly value={c.inverter} aria-label={`Inverter for ${c.name}`} />
+                          <textarea className="rti-cell-textarea" rows={2} readOnly={!canEdit} defaultValue={c.panel} key={`panel-${run.id}-${c.jobId}-${c.panel}`} aria-label={`Panel for ${c.name}`} onBlur={(event) => canEdit && event.currentTarget.value !== c.panel && saveStopItem(run.id, c, "panel", event.currentTarget.value)} />
+                        </td>
+                        <td className="rti-edit-cell">
+                          <textarea className="rti-cell-textarea" rows={2} readOnly={!canEdit} defaultValue={c.inverter} key={`inverter-${run.id}-${c.jobId}-${c.inverter}`} aria-label={`Inverter for ${c.name}`} onBlur={(event) => canEdit && event.currentTarget.value !== c.inverter && saveStopItem(run.id, c, "inverter", event.currentTarget.value)} />
+                          {c.inverterStruck ? <s className="rti-stop-item-struck" title="Crossed out in the Google Sheet (cancelled)">{c.inverterStruck}</s> : null}
                         </td>
                         {/* Battery: the stop's own battery, as on the Scheduling system's Delivery Schedule */}
                         <td className="rti-edit-cell">
-                          <textarea className="rti-cell-textarea" rows={2} readOnly value={c.batteryText ?? ""} aria-label={`Battery for ${c.name}`} />
+                          <textarea className="rti-cell-textarea" rows={2} readOnly={!canEdit} defaultValue={c.batteryText ?? ""} key={`battery-${run.id}-${c.jobId}-${c.batteryText}`} aria-label={`Battery for ${c.name}`} onBlur={(event) => canEdit && event.currentTarget.value !== (c.batteryText ?? "") && saveStopItem(run.id, c, "battery", event.currentTarget.value)} />
+                          {c.batteryStruck ? <s className="rti-stop-item-struck" title="Crossed out in the Google Sheet (cancelled)">{c.batteryStruck}</s> : null}
                         </td>
                         <td className="rti-date rti-eta-cell">
                           <div className="rti-eta-container">
@@ -12177,22 +12638,27 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                               <Calendar size={11} className="rti-eta-icon" />
                               <input
                                 type="date"
-                                readOnly
                                 className={`rti-eta-input ${c.etaDateSet === false ? "is-inherited" : "is-set"}`}
-                                value={c.etaDate}
+                                readOnly={!canEdit}
+                                defaultValue={c.etaDate}
+                                key={`eta-date-${run.id}-${c.jobId}-${c.etaDate}`}
                                 aria-label="Estimated arrival date"
-                                title={c.etaDateSet === false ? "Same as the run date" : "Estimated arrival date"}
+                                title={c.etaDateSet === false ? "Inherited from run date (click to customize)" : "Estimated arrival date"}
+                                onBlur={(event) => canEdit && event.currentTarget.value !== c.etaDate && saveStopItem(run.id, c, "etaDate", event.currentTarget.value)}
                               />
                             </div>
                             <div className="rti-eta-box">
                               <Clock3 size={11} className="rti-eta-icon" />
                               <input
                                 type="text"
-                                readOnly
                                 className={`rti-eta-input ${c.etaTimeSet === false ? "is-inherited" : "is-set"}`}
-                                value={c.etaTime}
+                                readOnly={!canEdit}
+                                defaultValue={c.etaTime}
+                                placeholder="09:00"
+                                key={`eta-time-${run.id}-${c.jobId}-${c.etaTime}`}
                                 aria-label="Estimated arrival time"
-                                title={c.etaTimeSet === false ? "Same as the run departure time" : "Estimated arrival time"}
+                                title={c.etaTimeSet === false ? "Inherited from run time (click to customize)" : "Estimated arrival time"}
+                                onBlur={(event) => canEdit && event.currentTarget.value !== c.etaTime && saveStopItem(run.id, c, "etaTime", event.currentTarget.value)}
                               />
                             </div>
                           </div>
@@ -12233,72 +12699,211 @@ function DeliveryScheduleView({ runs, tabs }: { runs: DeliveryRunPayload[]; tabs
                             </div>
                           </div>
                         </td>
-                        <td className={`rti-scheduling-team-cell ${c.teamClass}`}>{c.team || "–"}</td>
+                        <td className={`rti-scheduling-team-cell ${c.teamClass}`}>{dash(c.team)}</td>
                         <td className="rti-edit-cell rti-remark-cell">
-                          <textarea className="rti-cell-textarea" rows={2} readOnly value={c.remark} placeholder="Remarks" aria-label={`Remarks for ${c.name}`} />
+                          {/* Propose Delivery: stock goes out 1-2 days before installation; a
+                              same-day delivery needs a remark (as on the Scheduling system). */}
+                          {isPropose && run.deliveryDate && c.installDate
+                            ? run.deliveryDate > c.installDate
+                              ? <div className="rti-delivery-date-warning" role="alert">Delivery is after the installation date.</div>
+                              : run.deliveryDate === c.installDate && !c.remark
+                                ? <div className="rti-delivery-date-warning" role="alert">Same-day delivery: add a remark.</div>
+                                : null
+                            : null}
+                          <textarea className="rti-cell-textarea" rows={Math.max(2, (c.remark || "").split("\n").length + 1)} readOnly={!canEdit} defaultValue={c.remark} key={`remark-${run.id}-${c.jobId}-${c.remark}`} title={c.remark || undefined} aria-label={`Remarks for ${c.name}`} onBlur={(event) => canEdit && event.currentTarget.value !== c.remark && saveStopItem(run.id, c, "remark", event.currentTarget.value)} />
                         </td>
                       </tr>
+                      </Fragment>
                     );
                   })}
+                  {/* As on the Scheduling system: a run made by hand (or any Propose run, or a run with
+                      nobody on it) ends with a blank row to type the next customer into. An empty
+                      run's row also holds its date and time. */}
+                  {(run.manual || isPropose || run.customers.length === 0) && (
+                    <tr className="rti-row rti-add-stop-row">
+                      {isPropose && <td className="rti-move-cell" />}
+                      <td className="rti-date">
+                        {run.customers.length === 0 && (
+                          <>
+                            {run.manual ? (
+                              <input type="date" defaultValue={run.deliveryDate} key={`empty-date-${run.id}-${run.deliveryDate}`} aria-label="Delivery date for this run" onBlur={(event) => event.currentTarget.value && event.currentTarget.value !== run.deliveryDate && saveRunFields(run.id, { deliveryDate: event.currentTarget.value })} />
+                            ) : (
+                              <strong>{run.deliveryDate ? arrLong(run.deliveryDate) : dash("")}</strong>
+                            )}
+                            <div className="rti-slot-time-wrap">
+                              <Clock3 size={11} className="rti-slot-time-icon" aria-hidden="true" />
+                              <input type="text" className="rti-slot-time-input" defaultValue={run.departureTime} placeholder="09:00" key={`empty-departure-${run.id}-${run.departureTime}`} aria-label="Run departure time" onBlur={(event) => event.currentTarget.value !== run.departureTime && saveRunFields(run.id, { departureTime: event.currentTarget.value })} />
+                            </div>
+                          </>
+                        )}
+                      </td>
+                      <td colSpan={11} style={{ textAlign: "left" }}>
+                        <RunCustomerSearch
+                          jobs={assignableJobs}
+                          currentJobIds={run.customers.map((customer) => customer.jobId)}
+                          onSelect={(jobId) => onUpdateProposedRun(run.id, { addJobId: jobId })}
+                        />
+                      </td>
+                    </tr>
+                  )}
                 </Fragment>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <WarehouseListEditor warehouses={warehouses} onSave={onSaveWarehouses} />
+    </section>
+  );
+}
+
+// The Warehouses table under the Delivery Schedule, the same list as the Scheduling system's:
+// add, edit and remove the depots runs leave from. Each field saves when you leave it; renaming
+// a warehouse also renames it on every run that uses it.
+function WarehouseListEditor({
+  warehouses,
+  onSave,
+}: {
+  warehouses: DeliveryWarehouse[];
+  onSave: (list: DeliveryWarehouse[], rename?: { from: string; to: string }) => void;
+}) {
+  const [draft, setDraft] = useState<DeliveryWarehouse[]>(warehouses);
+  const [prevSaved, setPrevSaved] = useState(warehouses);
+  if (prevSaved !== warehouses) {
+    setPrevSaved(warehouses);
+    setDraft(warehouses);
+  }
+  const edit = (id: string, update: Partial<DeliveryWarehouse>) =>
+    setDraft((list) => list.map((item) => (item.id === id ? { ...item, ...update } : item)));
+  const commit = (id: string, field: keyof DeliveryWarehouse) => {
+    const before = warehouses.find((item) => item.id === id);
+    const after = draft.find((item) => item.id === id);
+    if (!after || (before && before[field] === after[field])) return;
+    const rename = field === "name" && before?.name && after.name.trim() ? { from: before.name, to: after.name.trim() } : undefined;
+    onSave(draft.map((item) => (item.id === id ? { ...item, name: item.name.trim() } : item)), rename);
+  };
+  return (
+    <section className="planning-group warehouse-section" style={{ marginTop: 18 }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <h2 className={styles.sectionTitle} style={{ margin: 0 }}>Warehouses</h2>
+          <p className={styles.note} style={{ margin: "4px 0 0" }}>
+            The depots delivery runs leave from. A run picks one by name, and the address saved here is what its ETAs are measured from.
+          </p>
+        </div>
+        <button
+          type="button"
+          className={styles.btnActionGhost}
+          onClick={() => {
+            const next = [...draft, { id: crypto.randomUUID(), name: "", city: "", address: "" }];
+            setDraft(next);
+            onSave(next);
+          }}
+        >
+          <Plus size={14} style={{ marginRight: 4, verticalAlign: "-2px" }} />
+          Add warehouse
+        </button>
+      </div>
+      <div className="table-wrap">
+        <table className="warehouse-table">
+          <thead>
+            <tr>
+              <th>Warehouse name</th>
+              <th>City</th>
+              <th>Address</th>
+              <th aria-label="Actions"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {draft.length === 0 ? (
+              <tr>
+                <td>&mdash;</td>
+                <td>&mdash;</td>
+                <td>&mdash;</td>
+                <td></td>
+              </tr>
+            ) : (
+              draft.map((warehouse) => (
+                <tr key={warehouse.id}>
+                  <td>
+                    <input value={warehouse.name} onChange={(event) => edit(warehouse.id, { name: event.target.value })} onBlur={() => commit(warehouse.id, "name")} placeholder="e.g. Johor Bahru Warehouse" aria-label="Warehouse name" />
+                  </td>
+                  <td>
+                    <input value={warehouse.city} onChange={(event) => edit(warehouse.id, { city: event.target.value })} onBlur={() => commit(warehouse.id, "city")} placeholder="e.g. Johor Bahru" aria-label="Warehouse city" />
+                  </td>
+                  <td className="warehouse-address-cell">
+                    <input value={warehouse.address} onChange={(event) => edit(warehouse.id, { address: event.target.value })} onBlur={() => commit(warehouse.id, "address")} placeholder="e.g. 15 Jalan Kenanga 1/6, Taman Desa Cemerlang, 81800 Ulu Tiram, Johor" aria-label="Warehouse address" />
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className={styles.btnActionGhost}
+                      aria-label={`Remove warehouse ${warehouse.name || "unnamed"}`}
+                      onClick={() => {
+                        if (!window.confirm(`Remove warehouse ${warehouse.name || "(unnamed)"}?`)) return;
+                        const next = draft.filter((item) => item.id !== warehouse.id);
+                        setDraft(next);
+                        onSave(next);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
     </section>
   );
 }
 
 // Project Team page header: the Delivery Schedule (the dashboard's delivery runs, read-only)
 // and its sync button. The Installation Schedule is no longer shown in the inventory system.
-function ProjectTeamTabs({
-  onSync,
-  syncing,
-  syncNote,
-}: {
-  // "Sync from Scheduling Dashboard": reads the latest saved schedule now.
-  onSync: () => void;
-  syncing: boolean;
-  syncNote: string | null;
-}) {
+function ProjectTeamTabs({ syncAction }: { syncAction?: React.ReactNode }) {
   return (
     <div className={styles.projectTeamBar}>
       <h2 className={styles.sectionTitle} style={{ margin: "10px 0 0" }}>
         Delivery Schedule
       </h2>
-      <div className={styles.projectTeamSync}>
-        {syncNote && <span className={styles.note} style={{ margin: 0 }}>{syncNote}</span>}
-        <button
-          type="button"
-          className={styles.btnActionGhost}
-          onClick={onSync}
-          disabled={syncing}
-          title="Read the latest Delivery Schedule from the Scheduling dashboard now"
-        >
-          {/* Grey circular-arrows icon (spins while syncing) */}
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="#6b7280"
-            strokeWidth="2.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-            className={syncing ? styles.syncSpin : undefined}
-            style={{ marginRight: "6px", verticalAlign: "-2px" }}
-          >
-            <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" />
-            <path d="M3 21v-5h5" />
-            <path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" />
-            <path d="M21 3v5h-5" />
-          </svg>
-          {syncing ? "Syncing…" : "Sync from Scheduling Dashboard"}
-        </button>
-      </div>
+      {syncAction && <div className={styles.projectTeamSync}>{syncAction}</div>}
     </div>
+  );
+}
+
+function ProjectTeamSyncAction({ onSync, syncing, syncNote }: { onSync: () => void; syncing: boolean; syncNote: string | null }) {
+  return (
+    <>
+      {syncNote && <span className={styles.note} style={{ margin: 0 }}>{syncNote}</span>}
+      <button
+        type="button"
+        className={styles.btnActionGhost}
+        onClick={onSync}
+        disabled={syncing}
+        title="Read the latest Delivery Schedule from the Scheduling dashboard now"
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#6b7280"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+          className={syncing ? styles.syncSpin : undefined}
+          style={{ marginRight: "6px", verticalAlign: "-2px" }}
+        >
+          <path d="M21 12a9 9 0 0 1-15.5 6.2L3 16" />
+          <path d="M3 21v-5h5" />
+          <path d="M3 12a9 9 0 0 1 15.5-6.2L21 8" />
+          <path d="M21 3v5h-5" />
+        </svg>
+        {syncing ? "Syncing…" : "Sync from Scheduling Dashboard"}
+      </button>
+    </>
   );
 }
 
@@ -12306,28 +12911,123 @@ function StockByCustomerTab() {
   // Delivery runs: read on open, then kept current with the Scheduling system while open.
   const [delivery, setDelivery] = useState<DeliveryRunPayload[] | null>(null);
   const [deliveryLoaded, setDeliveryLoaded] = useState(false);
+  const [assignableJobs, setAssignableJobs] = useState<DeliveryAssignableJob[]>([]);
+  const [warehouseOptions, setWarehouseOptions] = useState<string[]>([]);
+  const [warehouses, setWarehouses] = useState<DeliveryWarehouse[]>([]);
+  const [lastScheduleSync, setLastScheduleSync] = useState<string | null>(null);
+  // Everything the schedule's API returns besides the runs (the runs come from the watcher).
+  const applyDeliveryExtras = (data: DeliveryApiData) => {
+    if (data.assignableJobs) setAssignableJobs(data.assignableJobs);
+    if (data.warehouseOptions) setWarehouseOptions(data.warehouseOptions);
+    if (data.warehouses) setWarehouses(data.warehouses);
+    if (data.lastScheduleSync !== undefined) setLastScheduleSync(data.lastScheduleSync);
+  };
   useEffect(
     () =>
       watchDeliveryRuns<DeliveryRunPayload>(
         (runs) => {
-          if (runs.length > 0) setDelivery(runs);
+          setDelivery(runs);
         },
         () => setDeliveryLoaded(true),
       ),
     [],
   );
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/warehouse/delivery", { credentials: "same-origin", cache: "no-store" })
+      .then(async (response) => (response.ok ? (await response.json()) as DeliveryApiData : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        applyDeliveryExtras(data);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
 
   // Sync from Scheduling Dashboard: the delivery schedule read fresh (past the inventory's job copy).
   const [syncing, setSyncing] = useState(false);
   const [syncNote, setSyncNote] = useState<string | null>(null);
+  const [creatingRun, setCreatingRun] = useState(false);
+  const [newRunId, setNewRunId] = useState<string | null>(null);
+  async function reloadDelivery() {
+    const deliveryRes = await fetch("/api/warehouse/delivery?fresh=1", { credentials: "same-origin", cache: "no-store" });
+    if (!deliveryRes.ok) throw new Error("Saved, but the schedule could not be refreshed.");
+    const data = (await deliveryRes.json()) as DeliveryApiData;
+    if (data.runs) setDelivery(data.runs);
+    applyDeliveryExtras(data);
+  }
+
+  // Propose Delivery's automatic planning, as an admin's open Scheduling dashboard does it: next
+  // week's Propose to Install customers onto proposed runs, due runs across to Arranged Delivery.
+  // Admins only (the route refuses anyone else); the schedule reloads only when something changed.
+  async function autoPlanDelivery() {
+    try {
+      const response = await fetch("/api/warehouse/delivery/auto-plan", { method: "POST", credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) return;
+      const result = (await response.json()) as { changed?: boolean };
+      if (result.changed) await reloadDelivery();
+    } catch {
+      // Planning is retried on the next round; the schedule itself still shows.
+    }
+  }
+  useEffect(() => {
+    void autoPlanDelivery();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void autoPlanDelivery();
+    }, 5 * 60_000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync Google Sheet (Arranged Delivery): the same pull from the sheet as the Scheduling system.
+  const [syncingSheet, setSyncingSheet] = useState(false);
+  async function syncGoogleSheet() {
+    if (syncingSheet) return;
+    setSyncingSheet(true);
+    setSyncNote(null);
+    try {
+      const response = await fetch("/api/warehouse/delivery/sync-sheet", { method: "POST", credentials: "same-origin", cache: "no-store" });
+      const result = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) throw new Error(result.error || "Could not sync the Google Sheet.");
+      await reloadDelivery();
+      await autoPlanDelivery();
+      setSyncNote("Synced with Google Sheet");
+    } catch (error) {
+      setSyncNote(error instanceof Error ? error.message : "Could not sync the Google Sheet.");
+    } finally {
+      setSyncingSheet(false);
+    }
+  }
+
+  // The Warehouses table: the whole list is saved; a rename also renames it on the runs.
+  async function saveWarehouses(list: DeliveryWarehouse[], rename?: { from: string; to: string }) {
+    setWarehouses(list);
+    try {
+      const response = await fetch("/api/warehouse/delivery/warehouses", {
+        method: "PUT",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ warehouses: list, rename }),
+      });
+      const result = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) throw new Error(result.error || "Could not save the warehouses.");
+      await reloadDelivery();
+      setSyncNote("Warehouses saved");
+    } catch (error) {
+      setSyncNote(error instanceof Error ? error.message : "Could not save the warehouses.");
+    }
+  }
+
   async function syncFromScheduling() {
     setSyncing(true);
     setSyncNote(null);
     try {
       const deliveryRes = await fetch("/api/warehouse/delivery?fresh=1", { credentials: "same-origin", cache: "no-store" });
       if (!deliveryRes.ok) throw new Error("not ok");
-      const deliveryData = (await deliveryRes.json()) as { runs?: DeliveryRunPayload[] };
+      const deliveryData = (await deliveryRes.json()) as DeliveryApiData;
       if (deliveryData.runs) setDelivery(deliveryData.runs);
+      applyDeliveryExtras(deliveryData);
       setDeliveryLoaded(true);
       const clock = new Date().toLocaleString("en-GB", { timeZone: "Asia/Kuala_Lumpur", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
       setSyncNote(`Synced ${clock}`);
@@ -12338,13 +13038,64 @@ function StockByCustomerTab() {
     }
   }
 
-  const tabs = <ProjectTeamTabs onSync={() => void syncFromScheduling()} syncing={syncing} syncNote={syncNote} />;
+  async function createProposedRun(deliveryDate: string) {
+    if (creatingRun) return;
+    setCreatingRun(true);
+    setSyncNote(null);
+    try {
+      const response = await fetch("/api/warehouse/delivery/proposed-run", {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deliveryDate }),
+      });
+      const result = (await response.json().catch(() => ({}))) as { error?: string; run?: { id?: string } };
+      if (!response.ok) throw new Error(result.error || "Could not create the delivery run.");
+      // As on the Scheduling system: the run just made is shown first.
+      if (result.run?.id) setNewRunId(result.run.id);
+      const deliveryRes = await fetch("/api/warehouse/delivery?fresh=1", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!deliveryRes.ok) throw new Error("Run created, but the schedule could not be refreshed.");
+      const deliveryData = (await deliveryRes.json()) as DeliveryApiData;
+      if (deliveryData.runs) setDelivery(deliveryData.runs);
+      applyDeliveryExtras(deliveryData);
+      setDeliveryLoaded(true);
+      setSyncNote("Delivery run created");
+    } catch (error) {
+      setSyncNote(error instanceof Error ? error.message : "Could not create the delivery run.");
+    } finally {
+      setCreatingRun(false);
+    }
+  }
 
-  if (delivery) return <DeliveryScheduleView runs={delivery} tabs={tabs} />;
+  async function updateProposedRun(runId: string, mutation: ProposedRunMutation) {
+    try {
+      const response = await fetch("/api/warehouse/delivery/proposed-run", {
+        method: "PATCH",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ runId, ...mutation }),
+      });
+      const result = (await response.json().catch(() => ({}))) as { error?: string };
+      if (!response.ok) throw new Error(result.error || "Could not update the proposed delivery run.");
+      await reloadDelivery();
+      setSyncNote("Delivery schedule saved");
+    } catch (error) {
+      setSyncNote(error instanceof Error ? error.message : "Could not update the proposed delivery run.");
+    }
+  }
+
+  const syncAction = <ProjectTeamSyncAction onSync={() => void syncFromScheduling()} syncing={syncing} syncNote={syncNote} />;
+  const tabs = <ProjectTeamTabs syncAction={delivery ? undefined : syncAction} />;
+
+  if (delivery) return <DeliveryScheduleView runs={delivery} tabs={tabs} syncAction={syncAction} onCreateProposedRun={(deliveryDate) => void createProposedRun(deliveryDate)} assignableJobs={assignableJobs} warehouseOptions={warehouseOptions} onUpdateProposedRun={(runId, mutation) => void updateProposedRun(runId, mutation)} creatingRun={creatingRun} newRunId={newRunId} warehouses={warehouses} onSaveWarehouses={(list, rename) => void saveWarehouses(list, rename)} lastScheduleSync={lastScheduleSync} onSyncGoogleSheet={() => void syncGoogleSheet()} syncingSheet={syncingSheet} />;
 
   return (
-    <section className={styles.screen} aria-labelledby="warehouse-stock-customer">
-      <h1 id="warehouse-stock-customer">Project Team</h1>
+    <section className={styles.screen} aria-label="Project Team">
       {tabs}
       <p className={styles.note}>
         {deliveryLoaded

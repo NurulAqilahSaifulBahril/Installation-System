@@ -2046,25 +2046,59 @@ def sync_schedule():
     # they are kept as they are now rather than wiped by the sheet's runs. A
     # run is one of those when it says manual: true, or (older ones) when it
     # has no sheet week label and no per-stop sheet items.
-    query_db(PG_OPS_URL, PG_OPS_DB, PG_OPS_TOKEN, """
+    # Runs the dashboards planned from Propose to Install (ids "propose-<date>-...") give way to
+    # the sheet: a customer the sheet's delivery tab has on a run within 7 days comes off the
+    # planned run (an emptied one is dropped), so no one shows twice. Runs made by hand are kept
+    # whole. The same rule runs in lib/delivery-auto-plan.ts.
+    sheet_stops = [
+        {'jobId': j, 'date': (r.get('deliveryDate') or '')[:10]}
+        for r in delivery_runs_to_save
+        for j in r.get('jobIds', [])
+        if (r.get('deliveryDate') or '')[:10]
+    ]
+    query_db(PG_OPS_URL, PG_OPS_DB, PG_OPS_TOKEN, r"""
         UPDATE public.installation_ops_state
         SET state = jsonb_set(
                 state,
                 '{deliveryRuns}',
                 $1::jsonb || coalesce((
-                    SELECT jsonb_agg(r)
-                    FROM jsonb_array_elements(
-                        coalesce(state->'deliveryRuns', '[]'::jsonb)
-                    ) AS r
-                    WHERE r->'manual' = 'true'::jsonb
-                       OR (r->'manual' IS NULL
-                           AND coalesce(r->>'weekLabel', '') = ''
-                           AND r->'stopItems' IS NULL)
+                    SELECT jsonb_agg(x.run)
+                    FROM (
+                        SELECT
+                            CASE
+                                WHEN r->>'id' ~ '^propose-\d{4}-\d{2}-\d{2}-'
+                                     AND coalesce(r->>'deliveryDate', '') ~ '^\d{4}-\d{2}-\d{2}'
+                                THEN jsonb_set(r, '{jobIds}', coalesce((
+                                    SELECT jsonb_agg(j)
+                                    FROM jsonb_array_elements_text(coalesce(r->'jobIds', '[]'::jsonb)) AS j
+                                    WHERE NOT EXISTS (
+                                        SELECT 1
+                                        FROM jsonb_array_elements($2::jsonb) AS s
+                                        WHERE s->>'jobId' = j
+                                          AND abs((s->>'date')::date - left(r->>'deliveryDate', 10)::date) <= 7
+                                    )
+                                ), '[]'::jsonb))
+                                ELSE r
+                            END AS run,
+                            jsonb_array_length(coalesce(r->'jobIds', '[]'::jsonb)) AS before_count
+                        FROM jsonb_array_elements(
+                            coalesce(state->'deliveryRuns', '[]'::jsonb)
+                        ) AS r
+                        WHERE r->'manual' = 'true'::jsonb
+                           OR (r->'manual' IS NULL
+                               AND coalesce(r->>'weekLabel', '') = ''
+                               AND r->'stopItems' IS NULL)
+                    ) AS x
+                    WHERE NOT (
+                        x.run->>'id' ~ '^propose-\d{4}-\d{2}-\d{2}-'
+                        AND x.before_count > 0
+                        AND jsonb_array_length(coalesce(x.run->'jobIds', '[]'::jsonb)) = 0
+                    )
                 ), '[]'::jsonb)
             ),
             updated_at = NOW()
         WHERE id = 'default'
-    """, [json.dumps(delivery_runs_to_save)])
+    """, [json.dumps(delivery_runs_to_save), json.dumps(sheet_stops)])
 
     # Batch update installation_jobs with stock_details, arrival_date, arrival_time
     print(f"Updating {len(delivery_job_updates)} jobs with delivery remarks and ETAs...")

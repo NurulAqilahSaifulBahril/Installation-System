@@ -1132,6 +1132,123 @@ button.typeCard {
   max-width: 1120px;
 }
 
+/* Desktop Delivery Schedule: fit the table inside the page width (same as Home), slightly
+   smaller text, no sideways scroll. Overrides the dashboard's `.rti-team table` 1500px floor. */
+/* The table fits the page, so nothing needs to scroll inside it: the customer search's list can
+   drop below the last run instead of being clipped. */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table) {
+  overflow: visible;
+}
+
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table table) {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  font-size: 8px;
+}
+
+/* Every cell's own text (names, addresses, links, tags, buttons) at the same small size (8px), so
+   long values fit their column instead of being cut off. */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table table *) {
+  font-size: 8px;
+  line-height: 1.35;
+}
+
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table th),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td) {
+  padding-left: 4px;
+  padding-right: 4px;
+  overflow-wrap: anywhere;
+}
+
+/* Column headings (Slot … Remark) centred over their columns, broken only between words
+   (so "Installation Date" shows whole, on two lines if needed, never "INSTALLATI-ON"). */
+.deliveryScheduleScreen :global(.delivery-schedule-table tr.schedule-column-headers th) {
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: normal;
+  word-break: normal;
+  letter-spacing: 0;
+}
+
+/* Desktop Delivery Schedule runs a little wider than the other pages (1360px, not 1120px) so a
+   remark reads one item per line. The logo bar and tabs widen with it on this page only, so their
+   edges stay in line with the table. */
+.desktop.page:has(.deliveryScheduleScreen) .screen,
+.desktop.page:has(.deliveryScheduleScreen) .tabBar,
+.desktop.page:has(.deliveryScheduleScreen) .brandBar {
+  max-width: 1360px;
+}
+
+/* Columns at 1360px: Slot as wide as Customer (136px), Remark about 204px; the rest about as wide
+   as they were at 1120px (Battery and Scheduling Team a little narrower). Adds up to 100%. */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-date) { width: 10%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-customer) { width: 10%; min-width: 0; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-address) { width: 10%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-agent) { width: 5%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-phase) { width: 4%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-panel) { width: 7%; min-width: 0; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-inverter) { width: 10%; min-width: 0; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-battery) { width: 7%; min-width: 0; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-eta) { width: 7%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-inst-date) { width: 9%; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-scheduling-team) { width: 6%; min-width: 0; }
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table .rti-col-remark) { width: 15%; min-width: 0; }
+
+/* Slot date box the same size as the Customer box: both 120 x 18px (shrinking together on a
+   narrower screen, as both columns are 10%), with the same padding. */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date input[type="date"]),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td .rti-customer-wrap input.rti-name) {
+  display: block;
+  width: 120px;
+  max-width: 100%;
+  height: 18px;
+  box-sizing: border-box;
+  padding: 1px 2px;
+  margin-left: auto;
+  margin-right: auto;
+  /* Square-cornered boxes (not pill-shaped), like the time box under the date. */
+  border-radius: 4px;
+}
+
+/* The Remark cell drops the dashboard's 260px floor (the column width above sets it). */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-remark-cell) {
+  min-width: 0;
+}
+
+/* Values centred under their headings too (not the full-width "Add customer" row). */
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td:not([colspan])),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td:not([colspan]) input),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td:not([colspan]) textarea) {
+  text-align: center;
+}
+
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-eta-container) {
+  align-items: center;
+}
+
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-eta-box),
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-address),
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-slot-time-wrap),
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-customer-wrap),
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-inst-date-wrap) {
+  justify-content: center;
+}
+
+/* Hover pop-ups stay left-aligned so their label: value rows read cleanly. */
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-customer-popover),
+.deliveryScheduleScreen :global(.delivery-schedule-table .rti-inst-team-popover) {
+  text-align: left;
+}
+
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td input),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td select),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td textarea) {
+  font-size: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .desktop .tabBar {
   margin-bottom: 24px;
   gap: 6px;
@@ -2669,6 +2786,31 @@ button.typeCard {
 .btnActionGhost:hover {
   color: var(--red);
   border-color: var(--red);
+}
+
+.createDeliveryRunButton {
+  display: inline-flex;
+  width: 54px;
+  height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: #252525;
+  color: #fff;
+  cursor: pointer;
+}
+
+.createDeliveryRunButton:hover {
+  background: #111;
+  color: #fff;
+}
+
+.createDeliveryRunButton:disabled {
+  cursor: wait;
+  opacity: 0.65;
 }
 
 /* ── Stock In Barcode Scanner & SKU Verification Page ─────────────── */
@@ -7392,4 +7534,67 @@ button.lorryPhotoBox {
   color: #000;
   font-size: 14px;
   cursor: pointer;
+}
+
+/* Warehouses table under the Delivery Schedule (the Scheduling system styles these inputs only
+   inside its .planning-panel). */
+.deliveryScheduleScreen :global(.warehouse-table) {
+  width: 100%;
+  border-collapse: collapse;
+}
+.deliveryScheduleScreen :global(.warehouse-table th),
+.deliveryScheduleScreen :global(.warehouse-table td) {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line, #e2e8f0);
+  text-align: left;
+  font-size: 12px;
+}
+.deliveryScheduleScreen :global(.warehouse-table input) {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 6px;
+  box-sizing: border-box;
+}
+
+/* Remark: every line shown (the box grows to fit the whole remark), at the table's 8px. */
+.deliveryScheduleScreen :global(.delivery-schedule-table td.rti-remark-cell textarea.rti-cell-textarea) {
+  font-size: 8px;
+  line-height: 1.3;
+  padding: 3px 5px;
+  min-height: 0;
+  max-height: none;
+  height: auto;
+  overflow-y: hidden;
+  white-space: pre-wrap;
+}
+
+/* Slot, Customer, Address and Agent read left-aligned (the other columns stay centred). */
+.deliveryScheduleScreen :global(.delivery-schedule-table tr.schedule-column-headers th.rti-th-left),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-date),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-date input),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-customer-cell),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-customer-cell input),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-address-cell),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-address-cell textarea),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-agent),
+.deliveryScheduleScreen :global(.delivery-schedule-table tbody td.rti-agent input) {
+  text-align: left;
+}
+.deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date .rti-slot-time-wrap),
+.deliveryScheduleScreen :global(.delivery-schedule-table td.rti-customer-cell .rti-customer-wrap),
+.deliveryScheduleScreen :global(.delivery-schedule-table td.rti-address-cell .rti-address) {
+  justify-content: flex-start;
+}
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date input[type="date"]),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td .rti-customer-wrap input.rti-name) {
+  margin-left: 0;
+}
+
+/* The week bar ("DELIVERY~ Week : 21 Dec – 26 Dec 2026"): smaller, a little above the table's 8px. */
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table tbody tr.schedule-band .schedule-band-week) {
+  font-size: 10px;
 }

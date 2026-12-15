@@ -181,7 +181,15 @@ export function isSpecialCaseApproval(job: InstallationJob): boolean {
   ]
     .filter(Boolean)
     .join(" ");
-  return /special\s*case\s*approval/i.test(remarks);
+  return SPECIAL_CASE_REMARK.test(remarks);
+}
+
+// "Special Case" anywhere in a remark (any capitals or spacing; "Special case approval" too)
+// puts the customer on Ready to Install › Special Case.
+const SPECIAL_CASE_REMARK = /special\s*case/i;
+
+export function remarkSaysSpecialCase(text: string | null | undefined): boolean {
+  return SPECIAL_CASE_REMARK.test(text ?? "");
 }
 
 export function isJobReschedule(job: InstallationJob): boolean {
@@ -196,6 +204,26 @@ export function isJobReschedule(job: InstallationJob): boolean {
 }
 
 export function isJobPending(job: InstallationJob): boolean {
+  if (signalsJobPending(job)) return true;
+  // Has an installation date but nobody marked it Complete: Pending, never New Ready to
+  // Install (CHAI WAH HIN, INV-1004948, installed 2 Mar 2026 and still sat in New). Reschedule
+  // keeps its own bucket, and Complete / installed jobs are done, not pending.
+  if (
+    job.installationDate &&
+    job.customerAvailabilityStatus !== "complete" &&
+    job.customerAvailabilityStatus !== "reschedule" &&
+    job.scheduleStatus !== "installed"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+// Pending by what someone wrote: the Pending Complete status, or "pending" / "wait" in the
+// delivery status or remarks. Whether a customer enters Ready to Install at all reads this one
+// (not the installation-date rule in isJobPending), so a dated customer without the 2nd payment
+// does not newly show up there.
+export function signalsJobPending(job: InstallationJob): boolean {
   if (job.customerAvailabilityStatus === "pending_complete") return true;
   if (job.deliveryStatus && /pending/i.test(job.deliveryStatus)) return true;
   const availRemarks = (job.availabilityRemarks || "").toLowerCase();
@@ -295,6 +323,8 @@ export default function DepositScheduleTable({
   const [panelDraft, setPanelDraft] = useState<Record<string, string>>({});
   const [inverterDraft, setInverterDraft] = useState<Record<string, string>>({});
   const [remarkDraft, setRemarkDraft] = useState<Record<string, string>>({});
+  // A remark that says "Special Case", waiting on the pop-up before it is saved.
+  const [specialCaseConfirm, setSpecialCaseConfirm] = useState<{ job: InstallationJob; remark: string } | null>(null);
   const [proposedDateDraft, setProposedDateDraft] = useState<Record<string, string>>({});
   // Pending 10-second transition for jobs whose date was set
   const [pendingMoves, setPendingMoves] = useState<
@@ -443,8 +473,31 @@ export default function DepositScheduleTable({
   function handleRemarkBlur(job: InstallationJob) {
     const draftVal = remarkDraft[job.id];
     if (draftVal !== undefined && draftVal !== job.installationRemarks) {
+      // Writing "Special Case" moves the customer to Ready to Install › Special Case, so ask
+      // first. Cancel puts the remark back as it was and saves nothing.
+      if (!isSpecialCaseApproval(job) && remarkSaysSpecialCase(draftVal)) {
+        setSpecialCaseConfirm({ job, remark: draftVal });
+        return;
+      }
       onSaveJob?.({ ...job, installationRemarks: draftVal });
     }
+  }
+
+  // The Special Case pop-up's answer: Move saves the remark (the customer moves to Ready to
+  // Install › Special Case); Cancel puts the remark back as it was and saves nothing.
+  function answerSpecialCase(move: boolean) {
+    const pending = specialCaseConfirm;
+    if (!pending) return;
+    setSpecialCaseConfirm(null);
+    if (move) {
+      onSaveJob?.({ ...pending.job, installationRemarks: pending.remark });
+      return;
+    }
+    setRemarkDraft((prev) => {
+      const next = { ...prev };
+      delete next[pending.job.id];
+      return next;
+    });
   }
 
   function executeMove(job: InstallationJob, date: string) {
@@ -1169,6 +1222,49 @@ export default function DepositScheduleTable({
       </div>
 
       {/* Support Ticket Details & Photos Modal */}
+      {specialCaseConfirm && (
+        <div
+          className="om-ticket-modal-overlay"
+          onClick={() => answerSpecialCase(false)}
+          onKeyDown={(event) => event.key === "Escape" && answerSpecialCase(false)}
+        >
+          <div
+            className="om-ticket-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="special-case-confirm-title"
+            style={{ maxWidth: 440 }}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="om-ticket-modal-header">
+              <div>
+                <div className="om-ticket-modal-meta">
+                  <span className="awaiting-pill is-special-case is-active">Special Case</span>
+                </div>
+                <h3 id="special-case-confirm-title">Move to Special Case?</h3>
+              </div>
+              <button type="button" className="rti-files-close" onClick={() => answerSpecialCase(false)} aria-label="Cancel">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="om-ticket-modal-body">
+              <p style={{ margin: 0 }}>
+                The remark for <strong>{displayName(specialCaseConfirm.job.customerName)}</strong> says “Special Case”.
+                Move this customer to <strong>Ready to Install › Special Case</strong>?
+              </p>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 16 }}>
+                <button type="button" className="button secondary" onClick={() => answerSpecialCase(false)}>
+                  Cancel
+                </button>
+                <button type="button" className="button primary" autoFocus onClick={() => answerSpecialCase(true)}>
+                  Move to Special Case
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {ticketModalJob && ticketModalJob.supportTicket && (
         <div className="om-ticket-modal-overlay" onClick={() => setTicketModalJob(null)}>
           <div className="om-ticket-modal-card" onClick={(e) => e.stopPropagation()}>
