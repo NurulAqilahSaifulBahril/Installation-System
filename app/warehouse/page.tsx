@@ -12237,7 +12237,7 @@ function DeliveryScheduleView({
           <h2 style={{ margin: 0, fontSize: 16 }}>{isPropose ? "Propose Delivery" : "Arranged Delivery"}</h2>
           <p className={styles.note} style={{ margin: "2px 0 0" }}>
             {isPropose
-              ? "Next week's Propose to Install customers. A run moves to Arranged Delivery when its week starts."
+              ? "Next week's Propose to Install customers. A run moves to Arranged Delivery once its week has passed."
               : "Group customer materials into warehouse delivery routes."}
           </p>
         </div>

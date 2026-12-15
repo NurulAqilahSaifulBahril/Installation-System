@@ -13,7 +13,7 @@ export const dynamic = "force-dynamic";
 
 // Propose Delivery's automatic planning, run from Inventory Management the same way an admin's
 // open Scheduling dashboard runs it (lib/delivery-auto-plan.ts): next week's Propose to Install
-// customers are put on proposed runs, and runs whose week has come move to Arranged Delivery.
+// customers are put on proposed runs, and runs whose delivery week has passed move to Arranged Delivery.
 // Nothing is written when there is nothing to do.
 export async function POST(request: Request) {
   let user;

@@ -5,8 +5,8 @@ import type { InstallationJob } from "@/lib/types";
 // Propose Delivery's automatic planning, shared by the Scheduling dashboard (an admin's open
 // dashboard) and Inventory Management (POST /api/warehouse/delivery/auto-plan), so both plan the
 // same way:
-// 1. A proposed run whose delivery day falls in the current week (or earlier) moves to Arranged
-//    Delivery.
+// 1. A proposed run moves to Arranged Delivery once its delivery week (Monday to Saturday) has
+//    passed; until then it stays on Propose Delivery.
 // 2. Next week's Propose to Install customers are copied onto next week's proposed runs, unless
 //    already on a proposed run, on an arranged delivery run this week or later, or removed from
 //    Propose Delivery by hand. They are grouped by area, then by installation date, delivered
@@ -289,11 +289,11 @@ export function planProposedDelivery<R extends AutoPlanRun>(input: {
     }
   }
 
-  // A run whose delivery day is this week or earlier is due: it moves to Arranged Delivery
-  // (a Monday installation is delivered the Saturday before, so its run goes across straight away).
+  // A run is due once its delivery week has passed (the day after its Saturday): it then moves
+  // to Arranged Delivery. Until then it stays on Propose Delivery, this week's runs included.
   const due = proposed.filter((run) => {
-    const week = weekOf(run.deliveryDate);
-    return Boolean(week) && week <= thisWeek;
+    const end = run.deliveryDate ? weekBounds(run.deliveryDate.slice(0, 10))?.end ?? "" : "";
+    return Boolean(end) && end < todayIso;
   });
   proposed = proposed.filter((run) => !due.includes(run));
 

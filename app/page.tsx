@@ -283,7 +283,7 @@ type DeliveryRun = {
   manual?: boolean;
   // Propose Delivery's run for a week, filled automatically from Arranged
   // Installation: the Monday of that week. It moves to Arranged Delivery once
-  // that week is the current week.
+  // its delivery week has passed.
   autoWeek?: string;
 };
 
@@ -4722,8 +4722,8 @@ export default function DashboardPage() {
   }
 
   // Propose Delivery follows Propose to Install, by week:
-  // 1. A proposed run whose delivery day falls in the current week (or
-  //    earlier) moves to Arranged Delivery.
+  // 1. A proposed run moves to Arranged Delivery once its delivery week
+  //    (Monday to Saturday) has passed.
   // 2. Next week's Propose to Install customers are copied onto next week's
   //    proposed run, unless already on a proposed run, on an arranged
   //    delivery run this week or later, or removed from Propose Delivery by
@@ -12305,7 +12305,7 @@ function DeliveryPlanningView({
                 <h2>Propose Delivery</h2>
                 <p>
                   Next week&apos;s Propose to Install customers. A run moves to
-                  Arranged Delivery when its week starts.
+                  Arranged Delivery once its week has passed.
                 </p>
               </>
             ) : (
