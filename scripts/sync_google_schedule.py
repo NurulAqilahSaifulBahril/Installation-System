@@ -1017,7 +1017,11 @@ def sync_schedule():
           i.panel_qty,
           i.panel_rating,
           p_item.description as package_item_description,
-          coalesce(inv_prod.name, p.package_name) as inverter_name
+          coalesce(inv_prod.name, p.package_name) as inverter_name,
+          -- What the customer has paid on this invoice: a customer with an old unpaid quote
+          -- and a paid invoice (Lee Boon Lye: INV-1010320 draft, INV-1010617 paid) is matched
+          -- to the paid one (see pick_best_source).
+          coalesce((SELECT sum(amount) FROM payment WHERE linked_invoice = i.bubble_id), 0) as amount_paid
         FROM invoice i
         LEFT JOIN customer c ON c.customer_id = i.linked_customer
         LEFT JOIN agent a ON a.linked_user_login = i.linked_agent OR a.bubble_id = i.linked_agent
@@ -1179,17 +1183,28 @@ def sync_schedule():
         def pick_best_source(candidates):
             if not candidates:
                 return None
-            if len(candidates) == 1 or not sheet_addr_norm:
+            if len(candidates) == 1:
                 return candidates[0]
-            # Prefer candidate whose address best overlaps with Column C
-            addr_tokens = [tok for tok in re.split(r'[^a-z0-9]+', (c or '').lower()) if len(tok) >= 2]
-            best = candidates[0]
-            best_score = -1
-            for cand in candidates:
+            # A paid invoice first (an installation is booked on the invoice the customer paid,
+            # not on an old unpaid quote under the same name), then the address that best
+            # overlaps Column C, then the most paid. Ties keep the earlier candidate.
+            addr_tokens = [tok for tok in re.split(r'[^a-z0-9]+', (c or '').lower()) if len(tok) >= 2] if sheet_addr_norm else []
+            def paid_of(cand):
+                try:
+                    return float(cand.get('amount_paid') or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+            def rank(cand):
                 c_addr = (cand.get('address') or '').lower()
                 score = sum(2 if tok.isdigit() else 1 for tok in addr_tokens if tok in c_addr)
-                if score > best_score:
-                    best_score = score
+                paid = paid_of(cand)
+                return (1 if paid > 0 else 0, score, paid)
+            best = candidates[0]
+            best_rank = rank(best)
+            for cand in candidates[1:]:
+                cand_rank = rank(cand)
+                if cand_rank > best_rank:
+                    best_rank = cand_rank
                     best = cand
             return best
 
