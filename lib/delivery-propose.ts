@@ -4,7 +4,7 @@
 // 1. Area: customers in the same postcode town go together, and a customer in
 //    another postcode joins them when they are close by (NEAR_KM).
 // 2. Then installation date: one run per area per delivery day. Stock goes out
-//    DAYS_BEFORE_INSTALL days before the installation (never on a Sunday).
+//    DAYS_BEFORE_INSTALL days before the installation (a Sunday included).
 // 3. A far address (FAR_KM or more from the nearest warehouse, e.g. Selangor
 //    from JB) that would be alone joins the run nearest to it that day, as its
 //    first stop, and that run leaves early. Every run goes farthest stop first,
@@ -77,11 +77,10 @@ export function locate(postcode: string): Coordinates | null {
   return postcodeCoordinates(postcode) ?? BY_STATE_PREFIX[postcode.slice(0, 2)] ?? null;
 }
 
-// "2026-12-16" minus days, stepping back off a Sunday to the Saturday.
+// "2026-12-16" minus days (a Sunday is kept: deliveries can go out on Sundays).
 export function deliveryDateFor(installDate: string): string {
   const date = new Date(`${installDate.slice(0, 10)}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() - DAYS_BEFORE_INSTALL);
-  if (date.getUTCDay() === 0) date.setUTCDate(date.getUTCDate() - 1);
   return date.toISOString().slice(0, 10);
 }
 
