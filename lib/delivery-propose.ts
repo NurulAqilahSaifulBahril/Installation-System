@@ -95,9 +95,13 @@ function nearestWarehouse(
   point: Coordinates | null,
   warehouses: { name: string; coords: Coordinates | null }[],
 ): { name: string; coords: Coordinates | null; km: number | null } {
+  // An address that cannot be placed on the map (no postcode) goes to the JB warehouse, where
+  // most customers are; the first warehouse in the list only when there is no JB one.
+  const fallback =
+    warehouses.find((warehouse) => /\bjb\b|johor/i.test(warehouse.name)) ?? warehouses[0];
   let best: { name: string; coords: Coordinates | null; km: number | null } = {
-    name: warehouses[0]?.name ?? "",
-    coords: warehouses[0]?.coords ?? null,
+    name: fallback?.name ?? "",
+    coords: fallback?.coords ?? null,
     km: null,
   };
   if (!point) return best;
