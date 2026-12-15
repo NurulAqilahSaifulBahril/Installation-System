@@ -18,6 +18,7 @@ import { TrainingVideo } from "./TrainingVideo";
 const SHOW_LORRY_TIMELINE = false;
 import { PvDrawingImage } from "./PvDrawingImage";
 import { DateNav } from "./DateNav";
+import { SlotDateInput } from "@/app/components/SlotDateInput";
 import { Calendar, Clock3, MapPin, Pin, PinOff, Plus, Truck, Trash2 } from "lucide-react";
 import { classifyInvoiceLines, parseCountedItem } from "./invoice-lines";
 import { estimateMounting, ROOF_OPTIONS, type MountingSystemId, type Orientation, type RoofType } from "./mounting-estimate";
@@ -11865,18 +11866,19 @@ function addWeekDays(iso: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-function arrMonday(iso: string): string {
+// The Delivery Schedule's week starts on Sunday (Sunday to Saturday, as on the calendar).
+function arrWeekStart(iso: string): string {
   const { y, m, d } = arrParts(iso);
   const date = new Date(Date.UTC(y, m - 1, d));
-  const back = (date.getUTCDay() + 6) % 7;
+  const back = date.getUTCDay();
   date.setUTCDate(date.getUTCDate() - back);
   return date.toISOString().slice(0, 10);
 }
 
-function arrWeekLabel(mondayIso: string) {
-  const { y, m, d } = arrParts(mondayIso);
-  const sat = new Date(Date.UTC(y, m - 1, d + 5)).toISOString().slice(0, 10);
-  return `${arrShort(mondayIso)} – ${arrShort(sat)} ${arrParts(sat).y}`;
+function arrWeekLabel(sundayIso: string) {
+  const { y, m, d } = arrParts(sundayIso);
+  const sat = new Date(Date.UTC(y, m - 1, d + 6)).toISOString().slice(0, 10);
+  return `${arrShort(sundayIso)} – ${arrShort(sat)} ${arrParts(sat).y}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -11982,17 +11984,17 @@ type ProposedRunMutation = {
   newTable?: "before" | "after";
 };
 
-// Same wording as the dashboard's delivery week bar: the run's own date decides the Mon–Sat
+// Same wording as the dashboard's delivery week bar: the run's own date decides the Sun–Sat
 // week (the sheet's label, e.g. "1311 - 21/11/2026", is only used for a run with no date).
 function deliveryWeekLabel(weekLabel: string, deliveryDate: string): string {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) return `DELIVERY~ Week : ${arrWeekLabel(arrMonday(deliveryDate))}`;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)) return `DELIVERY~ Week : ${arrWeekLabel(arrWeekStart(deliveryDate))}`;
   const raw = weekLabel.trim();
   if (raw) {
     if (/^delivery\s*~/i.test(raw)) return raw;
     if (/^week\b/i.test(raw)) return `DELIVERY~ ${raw}`;
     return `DELIVERY~ Week : ${raw}`;
   }
-  return deliveryDate ? `DELIVERY~ Week : ${arrWeekLabel(arrMonday(deliveryDate))}` : "DELIVERY~ Unscheduled";
+  return deliveryDate ? `DELIVERY~ Week : ${arrWeekLabel(arrWeekStart(deliveryDate))}` : "DELIVERY~ Unscheduled";
 }
 
 // "09:00" -> "9am", "14:30" -> "2.30pm" (as the dashboard writes installation times).
@@ -12019,10 +12021,15 @@ function RunCustomerSearch({
   jobs,
   currentJobIds,
   onSelect,
+  onCancel,
+  focusOnOpen,
 }: {
   jobs: DeliveryAssignableJob[];
   currentJobIds: string[];
   onSelect: (jobId: string) => void;
+  onCancel?: () => void;
+  // Puts the cursor in the box as it appears (a row opened with "+").
+  focusOnOpen?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
@@ -12052,6 +12059,7 @@ function RunCustomerSearch({
       <input
         type="text"
         aria-label="Customer"
+        autoFocus={focusOnOpen}
         placeholder="Type customer name…"
         value={query}
         style={{ width: 170, padding: "4px 8px", borderRadius: 4, border: "1px solid var(--line, #deded9)", background: "var(--surface, #fff)", textAlign: "left" }}
@@ -12061,7 +12069,10 @@ function RunCustomerSearch({
         }}
         onKeyDown={(event) => {
           if (event.key === "Enter" && query.trim() && filtered.length > 0) pick(filtered[0].jobId);
-          else if (event.key === "Escape") setOpen(false);
+          else if (event.key === "Escape") {
+            setOpen(false);
+            onCancel?.();
+          }
         }}
       />
       {open && query.trim() && (
@@ -12134,13 +12145,13 @@ function DeliveryScheduleView({
     () => allRuns.filter((run) => run.status === status && (status !== "arranged" || run.customers.length > 0)),
     [allRuns, status],
   );
-  const todayWeek = arrMonday(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kuala_Lumpur" }));
+  const todayWeek = arrWeekStart(new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kuala_Lumpur" }));
   const nextProposedWeek = new Date(Date.parse(`${todayWeek}T00:00:00Z`) + 7 * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
   // Weeks with runs, plus this week (and next week on Propose Delivery), as on the Scheduling
   // system. Propose opens on next week; Arranged on the latest week that has runs. "all" = All Weeks.
-  const runWeeks = useMemo(() => Array.from(new Set(runs.map((r) => arrMonday(r.deliveryDate)))).sort(), [runs]);
+  const runWeeks = useMemo(() => Array.from(new Set(runs.map((r) => arrWeekStart(r.deliveryDate)))).sort(), [runs]);
   const latestWeek = runWeeks[runWeeks.length - 1] ?? todayWeek;
   const [selectedWeek, setSelectedWeek] = useState<string | null>(null);
   const week = selectedWeek ?? (status === "proposed" ? nextProposedWeek : latestWeek);
@@ -12161,12 +12172,28 @@ function DeliveryScheduleView({
   };
   // Pinned weeks lead the list (All Weeks and searches); kept on this screen only, as there.
   const [pinnedWeeks, setPinnedWeeks] = useState<Set<string>>(new Set());
+  // "+" on a run's last customer opens a blank row under it; "+" again or Esc closes it.
+  const [addRowRunId, setAddRowRunId] = useState<string | null>(null);
+  const addCustomerButton = (run: DeliveryRunPayload) => {
+    const isOpen = addRowRunId === run.id;
+    return (
+      <button
+        type="button"
+        className={isOpen ? "is-open" : undefined}
+        title={isOpen ? "Close the blank row" : "Add a customer to this table"}
+        aria-expanded={isOpen}
+        onClick={() => setAddRowRunId(isOpen ? null : run.id)}
+      >
+        +
+      </button>
+    );
+  };
   // ↑/↓ on Propose Delivery: the tables of the same week, in the order they are shown. A customer
   // moves to the table above (at its end) or below (at its start) and takes its slot date and time.
   const weekTables = (run: DeliveryRunPayload) => {
-    const week = arrMonday(run.deliveryDate);
+    const week = arrWeekStart(run.deliveryDate);
     return runs
-      .filter((item) => arrMonday(item.deliveryDate) === week)
+      .filter((item) => arrWeekStart(item.deliveryDate) === week)
       .sort((a, b) => (newRunId && a.id === newRunId ? -1 : newRunId && b.id === newRunId ? 1 : 0));
   };
   const moveToTable = (run: DeliveryRunPayload, jobId: string, step: -1 | 1) => {
@@ -12201,14 +12228,14 @@ function DeliveryScheduleView({
           .filter((r) => r.customers.length > 0)
       : week === "all"
         ? runs
-        : runs.filter((r) => arrMonday(r.deliveryDate) === week)
+        : runs.filter((r) => arrWeekStart(r.deliveryDate) === week)
   )
     .slice()
     .sort((a, b) => {
       // The run just created first (as on the Scheduling system), then pinned weeks.
       if (newRunId && a.id === newRunId) return -1;
       if (newRunId && b.id === newRunId) return 1;
-      return Number(pinnedWeeks.has(arrMonday(b.deliveryDate))) - Number(pinnedWeeks.has(arrMonday(a.deliveryDate)));
+      return Number(pinnedWeeks.has(arrWeekStart(b.deliveryDate))) - Number(pinnedWeeks.has(arrWeekStart(a.deliveryDate)));
     });
   const matchCount = shown.reduce((n, r) => n + r.customers.length, 0);
   // Editing works as on the Scheduling system's Delivery Schedule:
@@ -12365,19 +12392,19 @@ function DeliveryScheduleView({
                   <tr
                     className={`schedule-band rti-team-band rti-team-band-sub ${run.teamClass}${
                       run.isWarehouse ? " is-warehouse-sub" : ""
-                    }${pinnedWeeks.has(arrMonday(run.deliveryDate)) ? " is-pinned" : ""}`}
+                    }${pinnedWeeks.has(arrWeekStart(run.deliveryDate)) ? " is-pinned" : ""}`}
                   >
                     <th colSpan={isPropose ? 13 : 12} scope="colgroup">
                       <div className="schedule-band-sub-content">
                         <button
                           type="button"
                           className="schedule-band-pin"
-                          aria-pressed={pinnedWeeks.has(arrMonday(run.deliveryDate))}
-                          aria-label={`${pinnedWeeks.has(arrMonday(run.deliveryDate)) ? "Unpin" : "Pin"} ${deliveryWeekLabel(run.weekLabel, run.deliveryDate)}`}
-                          title={pinnedWeeks.has(arrMonday(run.deliveryDate)) ? "Unpin this week" : "Pin this week to the top"}
-                          onClick={() => togglePinnedWeek(arrMonday(run.deliveryDate))}
+                          aria-pressed={pinnedWeeks.has(arrWeekStart(run.deliveryDate))}
+                          aria-label={`${pinnedWeeks.has(arrWeekStart(run.deliveryDate)) ? "Unpin" : "Pin"} ${deliveryWeekLabel(run.weekLabel, run.deliveryDate)}`}
+                          title={pinnedWeeks.has(arrWeekStart(run.deliveryDate)) ? "Unpin this week" : "Pin this week to the top"}
+                          onClick={() => togglePinnedWeek(arrWeekStart(run.deliveryDate))}
                         >
-                          {pinnedWeeks.has(arrMonday(run.deliveryDate)) ? <PinOff size={14} /> : <Pin size={14} />}
+                          {pinnedWeeks.has(arrWeekStart(run.deliveryDate)) ? <PinOff size={14} /> : <Pin size={14} />}
                         </button>
                         <span className="schedule-band-week">{deliveryWeekLabel(run.weekLabel, run.deliveryDate)}</span>
                       </div>
@@ -12502,6 +12529,7 @@ function DeliveryScheduleView({
                                 >
                                   ↓
                                 </button>
+                                {ci === run.customers.length - 1 && addCustomerButton(run)}
                               </span>
                             </td>
                           );
@@ -12509,12 +12537,16 @@ function DeliveryScheduleView({
                         <td className="rti-date">
                           {/* The date moves only on a run made by hand; a sheet run's date is the sheet's. */}
                           <strong>{run.manual ? (
-                            <input type="date" defaultValue={run.deliveryDate} key={`date-${run.id}-${run.deliveryDate}`} aria-label="Delivery date for this run" onBlur={(event) => event.currentTarget.value && event.currentTarget.value !== run.deliveryDate && saveRunFields(run.id, { deliveryDate: event.currentTarget.value })} />
+                            <SlotDateInput value={run.deliveryDate} onPick={(deliveryDate) => saveRunFields(run.id, { deliveryDate })} />
                           ) : run.deliveryDate ? arrLong(run.deliveryDate) : dash("")}</strong>
                           <div className="rti-slot-time-wrap">
                             <Clock3 size={11} className="rti-slot-time-icon" aria-hidden="true" />
                             <input type="text" readOnly={!canEdit} className="rti-slot-time-input" defaultValue={run.departureTime} placeholder="09:00" key={`departure-${run.id}-${run.departureTime}`} aria-label="Run departure time" onBlur={(event) => canEdit && event.currentTarget.value !== run.departureTime && saveRunFields(run.id, { departureTime: event.currentTarget.value })} />
                           </div>
+                          {/* Arranged Delivery has no ↑/↓ column, so there "+" sits under the slot time. */}
+                          {!isPropose && run.manual && ci === run.customers.length - 1 && (
+                            <span className="rti-move-stop-buttons">{addCustomerButton(run)}</span>
+                          )}
                         </td>
                         <td className="rti-customer-cell">
                           <div className="rti-customer-wrap">
@@ -12636,15 +12668,15 @@ function DeliveryScheduleView({
                           <div className="rti-eta-container">
                             <div className="rti-eta-box">
                               <Calendar size={11} className="rti-eta-icon" />
-                              <input
-                                type="date"
-                                className={`rti-eta-input ${c.etaDateSet === false ? "is-inherited" : "is-set"}`}
+                              <SlotDateInput
+                                bare
+                                allowClear
+                                value={c.etaDate}
+                                textClassName={`rti-eta-input ${c.etaDateSet === false ? "is-inherited" : "is-set"}`}
                                 readOnly={!canEdit}
-                                defaultValue={c.etaDate}
-                                key={`eta-date-${run.id}-${c.jobId}-${c.etaDate}`}
-                                aria-label="Estimated arrival date"
+                                ariaLabel="Estimated arrival date"
                                 title={c.etaDateSet === false ? "Inherited from run date (click to customize)" : "Estimated arrival date"}
-                                onBlur={(event) => canEdit && event.currentTarget.value !== c.etaDate && saveStopItem(run.id, c, "etaDate", event.currentTarget.value)}
+                                onPick={(etaDate) => saveStopItem(run.id, c, "etaDate", etaDate)}
                               />
                             </div>
                             <div className="rti-eta-box">
@@ -12716,17 +12748,16 @@ function DeliveryScheduleView({
                       </Fragment>
                     );
                   })}
-                  {/* As on the Scheduling system: a run made by hand (or any Propose run, or a run with
-                      nobody on it) ends with a blank row to type the next customer into. An empty
-                      run's row also holds its date and time. */}
-                  {(run.manual || isPropose || run.customers.length === 0) && (
+                  {/* As on the Scheduling system: the blank row to type a customer into shows on a run with
+                      nobody on it (where it also holds the date and time), otherwise only after "+". */}
+                  {(run.customers.length === 0 || addRowRunId === run.id) && (
                     <tr className="rti-row rti-add-stop-row">
                       {isPropose && <td className="rti-move-cell" />}
                       <td className="rti-date">
                         {run.customers.length === 0 && (
                           <>
                             {run.manual ? (
-                              <input type="date" defaultValue={run.deliveryDate} key={`empty-date-${run.id}-${run.deliveryDate}`} aria-label="Delivery date for this run" onBlur={(event) => event.currentTarget.value && event.currentTarget.value !== run.deliveryDate && saveRunFields(run.id, { deliveryDate: event.currentTarget.value })} />
+                              <SlotDateInput value={run.deliveryDate} onPick={(deliveryDate) => saveRunFields(run.id, { deliveryDate })} />
                             ) : (
                               <strong>{run.deliveryDate ? arrLong(run.deliveryDate) : dash("")}</strong>
                             )}
@@ -12741,7 +12772,12 @@ function DeliveryScheduleView({
                         <RunCustomerSearch
                           jobs={assignableJobs}
                           currentJobIds={run.customers.map((customer) => customer.jobId)}
-                          onSelect={(jobId) => onUpdateProposedRun(run.id, { addJobId: jobId })}
+                          focusOnOpen={addRowRunId === run.id}
+                          onSelect={(jobId) => {
+                            onUpdateProposedRun(run.id, { addJobId: jobId });
+                            setAddRowRunId(null);
+                          }}
+                          onCancel={() => setAddRowRunId(null)}
                         />
                       </td>
                     </tr>

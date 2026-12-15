@@ -1,11 +1,12 @@
 import { planDeliveryRuns, postcodeIn, type ProposeStop, type ProposeWarehouse } from "@/lib/delivery-propose";
 import type { ScheduleDraft } from "@/lib/schedule-suggest";
 import type { InstallationJob } from "@/lib/types";
+import { formatPanelDisplay, jobPanelQuantity } from "@/lib/panel-utils";
 
 // Propose Delivery's automatic planning, shared by the Scheduling dashboard (an admin's open
 // dashboard) and Inventory Management (POST /api/warehouse/delivery/auto-plan), so both plan the
 // same way:
-// 1. A proposed run moves to Arranged Delivery once its delivery week (Monday to Saturday) has
+// 1. A proposed run moves to Arranged Delivery once its delivery week (Sunday to Saturday) has
 //    passed; until then it stays on Propose Delivery.
 // 2. Next week's Propose to Install customers are copied onto next week's proposed runs, unless
 //    already on a proposed run, on an arranged delivery run this week or later, or removed from
@@ -36,6 +37,21 @@ export function weekBounds(dateStr: string): { start: string; end: string } | nu
   return { start: local(monday), end: local(saturday) };
 }
 
+// Sunday to Saturday: the Delivery Schedule's own week (a Sunday delivery opens its week, as on
+// the calendar). Installation weeks stay Monday to Saturday (weekBounds above).
+export function deliveryWeekBounds(dateStr: string): { start: string; end: string } | null {
+  const date = new Date(`${dateStr.slice(0, 10)}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return null;
+  const sunday = addDaysIso(dateStr.slice(0, 10), -date.getDay());
+  return { start: sunday, end: addDaysIso(sunday, 6) };
+}
+
+// The Sunday of the delivery week after today's.
+export function nextDeliveryWeekStart(todayIso: string): string {
+  const start = deliveryWeekBounds(todayIso)?.start;
+  return start ? addDaysIso(start, 7) : "";
+}
+
 // The Monday of the week after today's (the week Propose Delivery plans).
 export function nextWeekStart(todayIso: string): string {
   const start = weekBounds(todayIso)?.start;
@@ -57,7 +73,9 @@ type PlanJob = Pick<
   | "postcode"
   | "address"
   | "city"
->;
+> &
+  // Panels, for the lorry limit (lib/delivery-propose.ts); the whole job when the caller has it.
+  Partial<InstallationJob>;
 
 // Who is on Propose to Install for a week, as that page lists them: dates placed on it,
 // customers with status Propose and a preferred date in the week who are not placed elsewhere,
@@ -224,11 +242,22 @@ export function planProposedDelivery<R extends AutoPlanRun>(input: {
     const jobById = new Map(jobs.map((job) => [job.id, job]));
     const stopFor = (jobId: string, installDate: string): ProposeStop => {
       const job = jobById.get(jobId);
+      const full = job as InstallationJob | undefined;
+      let panels = 0;
+      let panelText = "";
+      try {
+        panels = full ? jobPanelQuantity(full) : 0;
+        panelText = full ? formatPanelDisplay(full) : "";
+      } catch {
+        // A job without its invoice texts: counted as no panels.
+      }
       return {
         jobId,
         installDate,
         postcode: postcodeIn(`${job?.postcode || ""} ${job?.address || ""}`),
         town: job?.city || "",
+        panels,
+        panelText,
       };
     };
     const planned = planDeliveryRuns(
@@ -282,6 +311,7 @@ export function planProposedDelivery<R extends AutoPlanRun>(input: {
           installationGroupId: "",
           status: "pending_stock",
           jobIds: plan.jobIds,
+          ...(plan.stopItems ? { stopItems: plan.stopItems } : {}),
           manual: true,
           autoWeek: nextWeek,
         } as unknown as R,
@@ -289,10 +319,10 @@ export function planProposedDelivery<R extends AutoPlanRun>(input: {
     }
   }
 
-  // A run is due once its delivery week has passed (the day after its Saturday): it then moves
-  // to Arranged Delivery. Until then it stays on Propose Delivery, this week's runs included.
+  // A run is due once its delivery week (Sunday to Saturday) has passed: it then moves to
+  // Arranged Delivery. Until then it stays on Propose Delivery, this week's runs included.
   const due = proposed.filter((run) => {
-    const end = run.deliveryDate ? weekBounds(run.deliveryDate.slice(0, 10))?.end ?? "" : "";
+    const end = run.deliveryDate ? deliveryWeekBounds(run.deliveryDate.slice(0, 10))?.end ?? "" : "";
     return Boolean(end) && end < todayIso;
   });
   proposed = proposed.filter((run) => !due.includes(run));

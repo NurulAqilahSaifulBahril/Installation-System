@@ -5,7 +5,7 @@ import { requireUser } from "@/lib/warehouse-auth";
 import { readOpsState } from "@/lib/ops-store";
 import { cleanDeliveryStockRemark } from "@/lib/delivery-remark";
 import { isSedaApproved } from "@/lib/types";
-import { formatPanelDisplay } from "@/lib/panel-utils";
+import { formatPanelDisplay, panelCountFromText } from "@/lib/panel-utils";
 import type { InstallationJob } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -164,11 +164,14 @@ function phaseOf(job: Record<string, unknown>): string {
   return "";
 }
 
-function panelCount(job: Record<string, unknown>, panelText: string): number {
+// A stop's panels: its own Panel cell for this trip when it has one (a customer split over two
+// lorries counts 110 on one and 51 on the other), else the invoice quantity, else its panel text
+// ("161 Jinko 650W" and "42X 650W …" both read).
+function panelCount(job: Record<string, unknown>, panelText: string, ownStop: boolean): number {
+  if (ownStop) return panelCountFromText(panelText);
   const qty = job.panelQuantity;
   if (typeof qty === "number" && qty > 0) return qty;
-  const m = panelText.match(/(\d+)\s*[xX]\b/) || panelText.match(/(\d+)\s*(?:pcs|panels?)\b/i);
-  return m ? Number(m[1]) : 0;
+  return panelCountFromText(panelText);
 }
 
 // Teams with their own colour on the dashboard.
@@ -244,7 +247,7 @@ export async function GET(request: Request) {
         // The invoice's panel line when the trip has none of its own, read the same way as the
         // Scheduling system's Panel column.
         const panel = stopItem?.panel !== undefined ? str(stopItem.panel) : formatPanelDisplay(job as unknown as InstallationJob);
-        totalPanels += panelCount(job, panel);
+        totalPanels += panelCount(job, panel, stopItem?.panel !== undefined);
         const warehouseJob = isWarehouseJob(job);
         if (warehouseJob) anyWarehouseJob = true;
         const visits = Array.isArray(job.visits) ? (job.visits as { date?: string; time?: string }[]) : [];

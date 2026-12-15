@@ -131,3 +131,83 @@ export function formatPanelDisplay(job: InstallationJob): string {
   if (rating) return `${rating}W`;
   return existing;
 }
+
+// The panel count written in one text: "161 Jinko 650W", "42X 650W JinkoSolar …", "20 pcs",
+// "16 x 620W". 0 when it names none.
+export function panelCountFromText(text: string | null | undefined): number {
+  const value = (text ?? "").trim();
+  if (!value) return 0;
+  const patterns = [
+    /^\(?(\d{1,3})\s+(?:pcs|panels?\b|[A-Za-z])/i,
+    /(\d{1,3})\s*(?:pcs|panels?\b|[xX×]\b)/i,
+    /(\d{1,3})\s*(?:[*xX×])\s*\d{3,4}\s*W?/i,
+    /(\d{1,3})\s*(?:Jinko|LONGi|Trina|Canadian|Astronergy|JA\s*Solar|Risen|AE|Qcells|Mono|Poly|Bifacial)/i,
+  ];
+  for (const pattern of patterns) {
+    const m = value.match(pattern);
+    if (m) {
+      const num = parseInt(m[1], 10);
+      if (num > 0 && num < 300) return num;
+    }
+  }
+  return 0;
+}
+
+// The same text with its panel count changed: "161 Jinko 650W" -> "110 Jinko 650W",
+// "42X 650W …" -> "20X 650W …". A text with no count becomes "<n> panels".
+export function withPanelCount(text: string | null | undefined, count: number): string {
+  const value = (text ?? "").trim();
+  if (/^\(?\d{1,3}\)?(?=\s|[xX×]|pcs)/i.test(value)) return value.replace(/^\(?\d{1,3}\)?/, String(count));
+  if (/\d{1,3}\s*(?:[xX×]|pcs\b|panels?\b)/i.test(value)) return value.replace(/\d{1,3}(?=\s*(?:[xX×]|pcs\b|panels?\b))/i, String(count));
+  return `${count} panels`;
+}
+
+// A job's panel count (its invoice quantity, else read from its panel texts), as the Scheduling
+// system's Delivery Schedule totals it.
+export function jobPanelQuantity(job: InstallationJob): number {
+  if (job.panelQuantity && typeof job.panelQuantity === "number" && job.panelQuantity > 0) {
+    return job.panelQuantity;
+  }
+  const texts = [
+    job.powerOutput,
+    job.packageName,
+    job.remarks,
+    job.installationRemarks,
+    job.availabilityRemarks,
+  ].filter(Boolean) as string[];
+
+  for (const text of texts) {
+    const leadNumMatch = text.match(/^(\d{1,3})\s+(?:pcs|panels?\b|[A-Za-z])/i);
+    if (leadNumMatch) {
+      const num = parseInt(leadNumMatch[1], 10);
+      if (!isNaN(num) && num > 0 && num < 300) return num;
+    }
+    const explicitQtyMatch = text.match(/(\d{1,3})\s*(?:pcs|panels?\b|[xX×]\b)/i);
+    if (explicitQtyMatch) {
+      const num = parseInt(explicitQtyMatch[1], 10);
+      if (!isNaN(num) && num > 0 && num < 300) return num;
+    }
+    const mulMatch = text.match(/(\d{1,3})\s*(?:[*xX×])\s*\d{3,4}\s*W?/i);
+    if (mulMatch) {
+      const num = parseInt(mulMatch[1], 10);
+      if (!isNaN(num) && num > 0 && num < 300) return num;
+    }
+    const brandMatch = text.match(/(\d{1,3})\s*(?:Jinko|LONGi|Trina|Canadian|Astronergy|JA\s*Solar|Risen|AE|Qcells|Mono|Poly|Bifacial)/i);
+    if (brandMatch) {
+      const num = parseInt(brandMatch[1], 10);
+      if (!isNaN(num) && num > 0 && num < 300) return num;
+    }
+  }
+
+  for (const text of texts) {
+    const firstNum = text.match(/\b(\d{1,3})\b/);
+    if (firstNum) {
+      const num = parseInt(firstNum[1], 10);
+      if (!isNaN(num) && num > 0 && num <= 150) {
+        return num;
+      }
+    }
+  }
+
+  return 0;
+}

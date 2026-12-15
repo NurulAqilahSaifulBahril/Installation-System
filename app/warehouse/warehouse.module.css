@@ -1197,7 +1197,7 @@ button.typeCard {
 
 /* Slot date box the same size as the Customer box: both 120 x 18px (shrinking together on a
    narrower screen, as both columns are 10%), with the same padding. */
-.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date input[type="date"]),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date .slot-date-box),
 .desktop .deliveryScheduleScreen :global(.delivery-schedule-table td .rti-customer-wrap input.rti-name) {
   display: block;
   width: 120px;
@@ -7589,7 +7589,7 @@ button.lorryPhotoBox {
 .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-address-cell .rti-address) {
   justify-content: flex-start;
 }
-.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date input[type="date"]),
+.desktop .deliveryScheduleScreen :global(.delivery-schedule-table td.rti-date .slot-date-box),
 .desktop .deliveryScheduleScreen :global(.delivery-schedule-table td .rti-customer-wrap input.rti-name) {
   margin-left: 0;
 }

@@ -92,6 +92,8 @@ import {
   planProposedDelivery,
   proposeDismissKey,
   weekBounds,
+  deliveryWeekBounds,
+  nextDeliveryWeekStart,
 } from "@/lib/delivery-auto-plan";
 import {
   addDays,
@@ -117,10 +119,12 @@ import DepositScheduleTable, {
   isSpecialCaseApproval,
   isJobOM,
 } from "@/app/components/DepositScheduleTable";
-import { formatPanelDisplay } from "@/lib/panel-utils";
+import { formatPanelDisplay, jobPanelQuantity as getJobPanelQuantity, panelCountFromText } from "@/lib/panel-utils";
 import { pendingItemsFor } from "@/lib/pending-items";
 import ProjectTeamScheduleView from "@/app/components/ProjectTeamScheduleView";
 import ProjectSummaryView from "@/app/components/ProjectSummaryView";
+import DeliveryRulesCard from "@/app/components/DeliveryRulesCard";
+import { SlotDateInput } from "@/app/components/SlotDateInput";
 
 const PlanningMap = dynamic(() => import("@/app/components/PlanningMap"), {
   ssr: false,
@@ -1419,6 +1423,15 @@ function weekRangeLabel(dateStr: string): string {
     DAY_MONTH.format(new Date(`${value}T00:00:00`));
   const year = bounds.end.slice(0, 4);
   return `${part(bounds.start)} – ${part(bounds.end)} ${year}`;
+}
+
+// The Delivery Schedule's week, Sunday to Saturday: "20 Dec – 26 Dec 2026".
+function deliveryWeekRangeLabel(dateStr: string): string {
+  const bounds = deliveryWeekBounds(dateStr);
+  if (!bounds) return "Unscheduled";
+  const part = (value: string) =>
+    DAY_MONTH.format(new Date(`${value}T00:00:00`));
+  return `${part(bounds.start)} – ${part(bounds.end)} ${bounds.end.slice(0, 4)}`;
 }
 
 // A run's own name when it has one; otherwise its delivery date. Every
@@ -5491,6 +5504,7 @@ export default function DashboardPage() {
                 />
               );
             })}
+            {view === "delivery" && <DeliveryRulesCard />}
           </section>
         </>
       )}
@@ -6233,57 +6247,22 @@ function extractPanelBrand(text: string): string {
   return "";
 }
 
+// A run's panels: a stop with its own Panel cell on this trip counts that (one customer split over
+// two lorries reads 110 and 51), otherwise the job's whole panel count.
+function runPanelTotal(
+  run: { stopItems?: Record<string, { panel?: string }> },
+  runJobs: InstallationJob[],
+): number {
+  return runJobs.reduce((sum, job) => {
+    const own = run.stopItems?.[job.id]?.panel;
+    return sum + (own !== undefined ? panelCountFromText(own) : getJobPanelQuantity(job));
+  }, 0);
+}
+
 function derivedPowerOutput(job: InstallationJob): string {
   return formatPanelDisplay(job);
 }
 
-function getJobPanelQuantity(job: InstallationJob): number {
-  if (job.panelQuantity && typeof job.panelQuantity === "number" && job.panelQuantity > 0) {
-    return job.panelQuantity;
-  }
-  const texts = [
-    job.powerOutput,
-    job.packageName,
-    job.remarks,
-    job.installationRemarks,
-    job.availabilityRemarks,
-  ].filter(Boolean) as string[];
-
-  for (const text of texts) {
-    const leadNumMatch = text.match(/^(\d{1,3})\s+(?:pcs|panels?\b|[A-Za-z])/i);
-    if (leadNumMatch) {
-      const num = parseInt(leadNumMatch[1], 10);
-      if (!isNaN(num) && num > 0 && num < 300) return num;
-    }
-    const explicitQtyMatch = text.match(/(\d{1,3})\s*(?:pcs|panels?\b|[xX×]\b)/i);
-    if (explicitQtyMatch) {
-      const num = parseInt(explicitQtyMatch[1], 10);
-      if (!isNaN(num) && num > 0 && num < 300) return num;
-    }
-    const mulMatch = text.match(/(\d{1,3})\s*(?:[*xX×])\s*\d{3,4}\s*W?/i);
-    if (mulMatch) {
-      const num = parseInt(mulMatch[1], 10);
-      if (!isNaN(num) && num > 0 && num < 300) return num;
-    }
-    const brandMatch = text.match(/(\d{1,3})\s*(?:Jinko|LONGi|Trina|Canadian|Astronergy|JA\s*Solar|Risen|AE|Qcells|Mono|Poly|Bifacial)/i);
-    if (brandMatch) {
-      const num = parseInt(brandMatch[1], 10);
-      if (!isNaN(num) && num > 0 && num < 300) return num;
-    }
-  }
-
-  for (const text of texts) {
-    const firstNum = text.match(/\b(\d{1,3})\b/);
-    if (firstNum) {
-      const num = parseInt(firstNum[1], 10);
-      if (!isNaN(num) && num > 0 && num <= 150) {
-        return num;
-      }
-    }
-  }
-
-  return 0;
-}
 
 function titleCase(value: string) {
   return value
@@ -11252,12 +11231,12 @@ function formatDeliveryWeekLabel(
   weekLabel?: string | null,
   deliveryDate?: string | null,
 ): string {
-  // The run's own date decides the week, the same Mon–Sat week the week picker
+  // The run's own date decides the week, the same Sun–Sat week the week picker
   // filters on. The sheet's label ("23/10 - 30/10/2026") counts its weeks
   // Friday to Friday, so printing it here put a header that disagreed with the
   // picker above the very runs the picker had selected.
-  if (deliveryDate && weekBounds(deliveryDate)) {
-    return `DELIVERY~ Week : ${weekRangeLabel(deliveryDate)}`;
+  if (deliveryDate && deliveryWeekBounds(deliveryDate)) {
+    return `DELIVERY~ Week : ${deliveryWeekRangeLabel(deliveryDate)}`;
   }
   const raw = (weekLabel || "").trim();
   if (raw) {
@@ -11310,6 +11289,7 @@ function DeliveryRunCustomerSearch({
   onSelectCustomer,
   onCancel,
   compact,
+  focusOnOpen,
 }: {
   jobs: InstallationJob[];
   currentJobIds: string[];
@@ -11317,6 +11297,8 @@ function DeliveryRunCustomerSearch({
   onCancel: () => void;
   // Fits inside a table cell: no label, no cancel button, closed until typed in.
   compact?: boolean;
+  // Puts the cursor in the box as it appears (a row opened with "+").
+  focusOnOpen?: boolean;
 }) {
   const [query, setQuery] = useState("");
   const [isOpen, setIsOpen] = useState(!compact);
@@ -11346,7 +11328,7 @@ function DeliveryRunCustomerSearch({
       )}
       <input
         type="text"
-        autoFocus={!compact}
+        autoFocus={!compact || focusOnOpen}
         aria-label="Customer"
         style={{
           width: compact ? "170px" : "290px",
@@ -11571,11 +11553,11 @@ function DeliveryPlanningView({
     const weeks = new Set<string>();
     for (const run of runs) {
       if (run.deliveryDate) {
-        const start = weekBounds(run.deliveryDate)?.start;
+        const start = deliveryWeekBounds(run.deliveryDate)?.start;
         if (start) weeks.add(start);
       }
     }
-    const currentWeekStart = weekBounds(todayIso)?.start;
+    const currentWeekStart = deliveryWeekBounds(todayIso)?.start;
     if (currentWeekStart) {
       weeks.add(currentWeekStart);
     }
@@ -11586,7 +11568,7 @@ function DeliveryPlanningView({
     let latest = "";
     for (const run of runs) {
       if (run.deliveryDate) {
-        const start = weekBounds(run.deliveryDate)?.start;
+        const start = deliveryWeekBounds(run.deliveryDate)?.start;
         if (start && start > latest) {
           latest = start;
         }
@@ -11600,8 +11582,8 @@ function DeliveryPlanningView({
   const activeDeliveryWeek =
     selectedDeliveryWeek ??
     (stage === "propose"
-      ? nextWeekStart(todayIso) || "all"
-      : latestDeliveryWeek || weekBounds(todayIso)?.start || "all");
+      ? nextDeliveryWeekStart(todayIso) || "all"
+      : latestDeliveryWeek || deliveryWeekBounds(todayIso)?.start || "all");
 
   const allNavWeeks = useMemo(() => {
     const set = new Set(deliveryWeeks);
@@ -11850,10 +11832,10 @@ function DeliveryPlanningView({
   // then follows the new slot. A table left with nobody on it stays, so the customer can be moved
   // back (its Delete button removes it).
   function weekTablesOf(run: DeliveryRun): DeliveryRun[] {
-    const week = run.deliveryDate ? weekBounds(run.deliveryDate)?.start ?? "" : "";
+    const week = run.deliveryDate ? deliveryWeekBounds(run.deliveryDate)?.start ?? "" : "";
     return visibleRuns
       .map((entry) => entry.run)
-      .filter((item) => (item.deliveryDate ? weekBounds(item.deliveryDate)?.start ?? "" : "") === week);
+      .filter((item) => (item.deliveryDate ? deliveryWeekBounds(item.deliveryDate)?.start ?? "" : "") === week);
   }
 
   function moveStopToTable(run: DeliveryRun, jobId: string, step: -1 | 1) {
@@ -12125,7 +12107,7 @@ function DeliveryPlanningView({
       })
       .filter(({ run, runJobs }) => {
         if (filterByWeek) {
-          const runWeekStart = run.deliveryDate ? (weekBounds(run.deliveryDate)?.start ?? "") : "";
+          const runWeekStart = run.deliveryDate ? (deliveryWeekBounds(run.deliveryDate)?.start ?? "") : "";
           if (runWeekStart !== activeDeliveryWeek) return false;
         }
         if (!matchesDateSearch(run.deliveryDate, period)) return false;
@@ -12138,8 +12120,8 @@ function DeliveryPlanningView({
       .sort((a, b) => {
         if (a.run.id === newRunId) return -1;
         if (b.run.id === newRunId) return 1;
-        const weekKeyA = a.run.weekLabel || (a.run.deliveryDate ? (weekBounds(a.run.deliveryDate)?.start ?? "") : "undated");
-        const weekKeyB = b.run.weekLabel || (b.run.deliveryDate ? (weekBounds(b.run.deliveryDate)?.start ?? "") : "undated");
+        const weekKeyA = a.run.weekLabel || (a.run.deliveryDate ? (deliveryWeekBounds(a.run.deliveryDate)?.start ?? "") : "undated");
+        const weekKeyB = b.run.weekLabel || (b.run.deliveryDate ? (deliveryWeekBounds(b.run.deliveryDate)?.start ?? "") : "undated");
         const pinA = pinnedWeekKeys.has(weekKeyA) ? 0 : 1;
         const pinB = pinnedWeekKeys.has(weekKeyB) ? 0 : 1;
         if (pinA !== pinB) return pinA - pinB;
@@ -12242,7 +12224,7 @@ function DeliveryPlanningView({
       >
         {allNavWeeks.map((w) => (
           <option key={w} value={w}>
-            Week {weekRangeLabel(w)} {w === latestDeliveryWeek ? "(Latest)" : ""}
+            Week {deliveryWeekRangeLabel(w)} {w === latestDeliveryWeek ? "(Latest)" : ""}
           </option>
         ))}
         <option value="all">All Weeks</option>
@@ -12384,36 +12366,21 @@ function DeliveryPlanningView({
               {visibleRuns.map(({ run, runJobs }, index) => {
                 const feedback = etaFeedback[run.id];
                 const weekKey = run.weekLabel || (run.deliveryDate
-                  ? (weekBounds(run.deliveryDate)?.start ?? "undated")
+                  ? (deliveryWeekBounds(run.deliveryDate)?.start ?? "undated")
                   : "undated");
 
                 const isWarehouse = isWarehouseScheduleRun(run, runJobs);
                 // A run made here with the create button (not one synced from the
                 // Google Sheet) can have its date and customers edited in the table.
                 const isManualRun = isManualDeliveryRun(run);
-                const slotCell = (
+                const renderSlotCell = (below?: React.ReactNode) => (
                           <td className="rti-date">
                             <strong>
                               {isManualRun ? (
-                                <input
-                                  type="date"
+                                <SlotDateInput
                                   value={run.deliveryDate || ""}
-                                  title="Delivery date for this run"
-                                  aria-label="Delivery date for this run"
-                                  style={{
-                                    font: "inherit",
-                                    color: "inherit",
-                                    background: "transparent",
-                                    border: "1px dashed var(--line, #cbd5e1)",
-                                    borderRadius: "4px",
-                                    padding: "1px 3px",
-                                    maxWidth: "100%",
-                                  }}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={(e) => {
-                                    if (e.target.value)
-                                      updateRun(run.id, { deliveryDate: e.target.value });
-                                  }}
+                                  style={{ background: "transparent", border: "1px dashed var(--line, #cbd5e1)" }}
+                                  onPick={(deliveryDate) => updateRun(run.id, { deliveryDate })}
                                 />
                               ) : run.deliveryDate ? (
                                 formatDateOnly(run.deliveryDate)
@@ -12439,7 +12406,24 @@ function DeliveryPlanningView({
                                 }
                               />
                             </div>
+                            {below}
                           </td>
+                );
+                // "+" on a run's last customer opens a blank row under it; "+" again or Esc closes it.
+                const addRowOpen = activeAddRunId === run.id;
+                const addCustomerButton = (
+                  <button
+                    type="button"
+                    className={addRowOpen ? "is-open" : undefined}
+                    title={addRowOpen ? "Close the blank row" : "Add a customer to this table"}
+                    aria-expanded={addRowOpen}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setActiveAddRunId(addRowOpen ? null : run.id);
+                    }}
+                  >
+                    +
+                  </button>
                 );
                 const rawTeamNum = (() => {
                   const raw = `${run.deliveryTeam || ""} ${run.name || ""}`;
@@ -12625,12 +12609,9 @@ function DeliveryPlanningView({
                           <div className="rti-run-actions">
                             <div
                               className="rti-total-pcs-tag"
-                              title={`Total panels for this run: ${runJobs.reduce((sum, j) => sum + getJobPanelQuantity(j), 0)} PCS`}
+                              title={`Total panels for this run: ${runPanelTotal(run, runJobs)} PCS`}
                             >
-                              {runJobs.reduce(
-                                (sum, j) => sum + getJobPanelQuantity(j),
-                                0,
-                              )}{" "}
+                              {runPanelTotal(run, runJobs)}{" "}
                               PCS
                             </div>
                           </div>
@@ -12931,11 +12912,17 @@ function DeliveryPlanningView({
                                   >
                                     ↓
                                   </button>
+                                  {isManualRun && stopIndex === runJobs.length - 1 && addCustomerButton}
                                 </span>
                               </td>
                             );
                           })()}
-                          {slotCell}
+                          {/* Arranged Delivery has no ↑/↓ column, so there "+" sits under the slot time. */}
+                          {renderSlotCell(
+                            stage !== "propose" && isManualRun && stopIndex === runJobs.length - 1 ? (
+                              <span className="rti-move-stop-buttons">{addCustomerButton}</span>
+                            ) : null,
+                          )}
 
                           {/* 2. Customer (Phone and Email on Hover) */}
                           <td>
@@ -13182,20 +13169,20 @@ function DeliveryPlanningView({
                                   size={11}
                                   className="rti-eta-icon"
                                 />
-                                <input
-                                  type="date"
-                                  className={`rti-eta-input ${
+                                <SlotDateInput
+                                  bare
+                                  allowClear
+                                  value={etaDate}
+                                  textClassName={`rti-eta-input ${
                                     etaIsSet ? "is-set" : "is-inherited"
                                   }`}
-                                  value={etaDate}
+                                  ariaLabel="Estimated arrival date"
                                   title={
                                     etaIsSet
                                       ? "Estimated arrival date"
                                       : "Inherited from run date (click to customize)"
                                   }
-                                  onChange={(e) =>
-                                    saveEta({ date: e.target.value })
-                                  }
+                                  onPick={(date) => saveEta({ date })}
                                 />
                               </div>
                               <div className="rti-eta-box">
@@ -13378,15 +13365,16 @@ function DeliveryPlanningView({
 
                     {/* Add Customer row — only for a run that has no customers
                         yet (a freshly created one); existing runs don't show it. */}
-                    {/* A manual run always ends with a blank row: set the slot and
-                        type a customer straight into the table. */}
-                    {isManualRun && (
+                    {/* A manual run's blank row: shown while the run has nobody on it,
+                        otherwise only after "+" on its last customer. */}
+                    {isManualRun && (runJobs.length === 0 || addRowOpen) && (
                       <tr className="rti-row">
                         {stage === "propose" && <td className="rti-move-cell" />}
-                        {slotCell}
+                        {renderSlotCell()}
                         <td onClick={(e) => e.stopPropagation()}>
                           <DeliveryRunCustomerSearch
                             compact
+                            focusOnOpen={addRowOpen}
                             jobs={jobs}
                             currentJobIds={run.jobIds}
                             onSelectCustomer={(selectedJobId) => {
@@ -13394,8 +13382,9 @@ function DeliveryPlanningView({
                                 jobIds: [...run.jobIds, selectedJobId],
                                 ...stopItemsPatch(run, selectedJobId),
                               });
+                              setActiveAddRunId(null);
                             }}
-                            onCancel={() => {}}
+                            onCancel={() => setActiveAddRunId(null)}
                           />
                         </td>
                         <td colSpan={10} />

@@ -9,20 +9,29 @@
 //    from JB) that would be alone joins the run nearest to it that day, as its
 //    first stop, and that run leaves early. Every run goes farthest stop first,
 //    then on to the nearest stop each time.
+// 4. A lorry carries at most LORRY_MAX_PANELS panels: a run over that goes out on more lorries
+//    (same day, same warehouse), and one customer over it is split across lorries, the first
+//    lorries full, each stop carrying its own panel count (the inverter and battery go on the
+//    first lorry).
 
 import { distanceKm, postcodeCoordinates, type Coordinates } from "@/lib/postcode-coords";
+import { withPanelCount } from "@/lib/panel-utils";
 
 export const NEAR_KM = 15;
 export const FAR_KM = 80;
 export const DAYS_BEFORE_INSTALL = 2;
 export const EARLY_DEPARTURE = "06:00";
 export const NORMAL_DEPARTURE = "09:00";
+export const LORRY_MAX_PANELS = 110;
 
 export type ProposeStop = {
   jobId: string;
   installDate: string;
   postcode: string;
   town: string;
+  // The customer's panel count and their Panel text ("161 Jinko 650W"); 0 / "" when unknown.
+  panels?: number;
+  panelText?: string;
 };
 
 export type ProposeWarehouse = { name: string; address: string };
@@ -32,7 +41,53 @@ export type PlannedRun = {
   warehouse: string;
   departureTime: string;
   jobIds: string[];
+  // A customer split across lorries: this lorry's own Panel / Inverter / Battery for them.
+  stopItems?: Record<string, { panel: string; inverter?: string; battery?: string }>;
 };
+
+// One area's stops (in delivery order) packed onto lorries of at most LORRY_MAX_PANELS panels.
+export function packLorries(
+  stops: { jobId: string; panels?: number; panelText?: string }[],
+): { jobIds: string[]; stopItems?: PlannedRun["stopItems"] }[] {
+  const lorries: { jobIds: string[]; panels: number; stopItems?: PlannedRun["stopItems"] }[] = [];
+  let current: (typeof lorries)[number] | null = null;
+  const open = () => {
+    current = { jobIds: [], panels: 0 };
+    lorries.push(current);
+    return current;
+  };
+  for (const stop of stops) {
+    const panels = Math.max(0, stop.panels ?? 0);
+    if (panels > LORRY_MAX_PANELS) {
+      // Split: full lorries first, the rest on the last one.
+      let left = panels;
+      let first = true;
+      while (left > 0) {
+        const load = Math.min(LORRY_MAX_PANELS, left);
+        const lorry = open();
+        lorry.jobIds.push(stop.jobId);
+        lorry.panels = load;
+        lorry.stopItems = {
+          [stop.jobId]: first
+            ? { panel: withPanelCount(stop.panelText, load) }
+            : { panel: withPanelCount(stop.panelText, load), inverter: "", battery: "" },
+        };
+        first = false;
+        left -= load;
+      }
+      // The last lorry's spare room still takes the next customers.
+      current = lorries[lorries.length - 1];
+      continue;
+    }
+    const lorry: (typeof lorries)[number] =
+      current && (current as (typeof lorries)[number]).panels + panels <= LORRY_MAX_PANELS
+        ? (current as (typeof lorries)[number])
+        : open();
+    lorry.jobIds.push(stop.jobId);
+    lorry.panels += panels;
+  }
+  return lorries.map(({ jobIds, stopItems }) => (stopItems ? { jobIds, stopItems } : { jobIds }));
+}
 
 // Rough state centres for postcodes the town table does not know (the table
 // covers Johor), so an out-of-state address still reads as far away.
@@ -230,12 +285,14 @@ export function planDeliveryRuns(
               .map((s) => distanceKm(warehouse.coords!, s.coords!)),
           )
         : 0;
-      runs.push({
-        deliveryDate,
-        warehouse: warehouse.name,
-        departureTime: farthestKm >= FAR_KM ? EARLY_DEPARTURE : NORMAL_DEPARTURE,
-        jobIds: ordered.map((s) => s.jobId),
-      });
+      for (const lorry of packLorries(ordered)) {
+        runs.push({
+          deliveryDate,
+          warehouse: warehouse.name,
+          departureTime: farthestKm >= FAR_KM ? EARLY_DEPARTURE : NORMAL_DEPARTURE,
+          ...lorry,
+        });
+      }
     }
   }
   return runs;

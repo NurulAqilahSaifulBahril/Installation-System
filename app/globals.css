@@ -10250,6 +10250,11 @@ tr.schedule-band.rti-team-warehouse .rti-total-pcs-tag {
   border-color: #2563eb;
   color: #2563eb;
 }
+.rti-move-stop-buttons button.is-open {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #fff;
+}
 .rti-move-stop-buttons button:disabled {
   opacity: 0.35;
   cursor: not-allowed;
@@ -10260,3 +10265,90 @@ tr.schedule-band.rti-team-warehouse .rti-total-pcs-tag {
 .delivery-schedule-table th.rti-th-move { padding-left: 2px; padding-right: 2px; font-size: 10px; }
 .delivery-schedule-table td.rti-move-cell { padding: 4px 2px; text-align: center; vertical-align: middle; }
 .delivery-schedule-table td.rti-move-cell .rti-move-stop-buttons { flex-direction: column; align-items: center; gap: 3px; margin-top: 0; }
+
+/* Delivery Schedule Slot date ("20 Dec 2026"): the date reads as text, and a see-through date box
+   on top opens the picker when clicked (see app/components/SlotDateInput.tsx). */
+.slot-date-box {
+  position: relative;
+  display: inline-block;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 4px;
+  border: 1px solid var(--line, #cbd5e1);
+  border-radius: 4px;
+  background: #fff;
+  font: inherit;
+  color: inherit;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.slot-date-box .slot-date-text {
+  pointer-events: none;
+}
+.slot-date-box input[type="date"] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+/* ETA date: the same "20 Dec 2026" date, inside the ETA box's own border. */
+.slot-date-box.is-bare {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.slot-date-box.is-bare .slot-date-text {
+  display: block;
+  width: auto;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.slot-date-box.is-readonly,
+.slot-date-box.is-readonly input[type="date"] {
+  cursor: default;
+}
+
+/* Delivery Schedule Rules: the card after Complete Installation, and its notes under the cards. */
+.delivery-rules-card strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 17px;
+  line-height: 36px;
+}
+.delivery-rules-notes {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+  gap: 16px 28px;
+  padding: 17px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+.delivery-rules-notes h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.delivery-rules-notes ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+}
