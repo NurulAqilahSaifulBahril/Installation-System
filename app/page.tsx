@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import {
   Fragment,
+  memo,
   startTransition,
   useCallback,
   useDeferredValue,
@@ -53,6 +54,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import dynamic from "next/dynamic";
 import {
@@ -3470,6 +3472,20 @@ function SpecRow({
   );
 }
 
+// A tab kept mounted but hidden is not redrawn for changes made on another tab: it keeps its
+// last render and catches up when it is shown again. Installation Schedule alone is about 25,000
+// elements, which made every ↑/↓ on Propose Delivery take over a second.
+const DashboardTab = memo(
+  function DashboardTab({ shown, children }: { shown: boolean; children: ReactNode }) {
+    return (
+      <div className="workspace-panel-tab" style={{ display: shown ? "contents" : "none" }}>
+        {children}
+      </div>
+    );
+  },
+  (previous, next) => !previous.shown && !next.shown,
+);
+
 export default function DashboardPage() {
   const [view, setView] = useState<DashboardView>("groups");
   const [visitedViews, setVisitedViews] = useState<Set<DashboardView>>(() => new Set(["groups"]));
@@ -5511,10 +5527,7 @@ export default function DashboardPage() {
 
       <section className="workspace">
         {visitedViews.has("project") && (
-          <div
-            className="workspace-panel-tab"
-            style={{ display: view === "project" ? "contents" : "none" }}
-          >
+          <DashboardTab shown={view === "project"}>
             <ProjectTeamScheduleView
               jobs={activeJobs}
               groups={scopedGroups}
@@ -5526,14 +5539,11 @@ export default function DashboardPage() {
               readOnly={isReadOnly}
               proposeTeamCrews={scheduleDraft.teamCrews}
             />
-          </div>
+          </DashboardTab>
         )}
 
         {visitedViews.has("groups") && (
-          <div
-            className="workspace-panel-tab"
-            style={{ display: view === "groups" ? "contents" : "none" }}
-          >
+          <DashboardTab shown={view === "groups"}>
             <InstallationGroupsView
               groups={scopedGroups}
               jobs={activeJobs}
@@ -5569,30 +5579,24 @@ export default function DashboardPage() {
               syncingSheet={syncingSchedule}
               lastScheduleSync={lastScheduleSyncTime}
             />
-          </div>
+          </DashboardTab>
         )}
 
         {visitedViews.has("summary") && (
-          <div
-            className="workspace-panel-tab"
-            style={{ display: view === "summary" ? "contents" : "none" }}
-          >
+          <DashboardTab shown={view === "summary"}>
             <ProjectSummaryView
               jobs={activeJobs}
               groups={scopedGroups}
               readOnly={isReadOnly}
             />
-          </div>
+          </DashboardTab>
         )}
 
         {/* Site Check: the SiteFlow site survey app (public/site-check, built by
             scripts/build-site-check.py), restyled to match this dashboard. Kept mounted
             once opened so a half-filled survey survives switching tabs. */}
         {visitedViews.has("sitecheck") && (
-          <div
-            className="workspace-panel-tab"
-            style={{ display: view === "sitecheck" ? "contents" : "none" }}
-          >
+          <DashboardTab shown={view === "sitecheck"}>
             <section className="site-check-view" aria-label="Site Assessment">
               <iframe
                 src="/site-check/index.html"
@@ -5602,14 +5606,11 @@ export default function DashboardPage() {
                 }`}
               />
             </section>
-          </div>
+          </DashboardTab>
         )}
 
         {visitedViews.has("delivery") && (
-          <div
-            className="workspace-panel-tab"
-            style={{ display: view === "delivery" ? "contents" : "none" }}
-          >
+          <DashboardTab shown={view === "delivery"}>
             <DeliveryPlanningView
               stage={deliveryStage}
               onStageChange={setDeliveryStage}
@@ -5639,7 +5640,7 @@ export default function DashboardPage() {
               syncingSheet={syncingSchedule}
               lastScheduleSync={lastScheduleSyncTime}
             />
-          </div>
+          </DashboardTab>
         )}
 
       </section>
