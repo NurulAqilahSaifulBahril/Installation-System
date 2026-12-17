@@ -8,6 +8,7 @@ import { readCodesFromPhoto } from "./serial-scanner";
 import PoVerificationPage from "./PoVerification";
 import { DownloadReportButton, reportFileName } from "./ReportDownload";
 import { encodeItemList } from "@/lib/item-list-pdf";
+import { keepSharedCustomersTogether, tableBeside } from "@/lib/delivery-order";
 import { DeliveryOrderDialog } from "./DeliveryOrder";
 import { LorryTimeline, type TimelineRun } from "./LorryTimeline";
 import { watchDeliveryRuns } from "./delivery-feed";
@@ -12192,13 +12193,19 @@ function DeliveryScheduleView({
   // moves to the table above (at its end) or below (at its start) and takes its slot date and time.
   const weekTables = (run: DeliveryRunPayload) => {
     const week = arrWeekStart(run.deliveryDate);
-    return runs
+    const sorted = runs
       .filter((item) => arrWeekStart(item.deliveryDate) === week)
       .sort((a, b) => (newRunId && a.id === newRunId ? -1 : newRunId && b.id === newRunId ? 1 : 0));
+    return keepSharedCustomersTogether(
+      sorted,
+      (item) => item.deliveryDate,
+      (item) => (item.id === newRunId ? [] : item.customers.map((c) => c.jobId)),
+    );
   };
   const moveToTable = (run: DeliveryRunPayload, jobId: string, step: -1 | 1) => {
     const tables = weekTables(run);
-    const target = tables[tables.findIndex((item) => item.id === run.id) + step];
+    const at = tables.findIndex((item) => item.id === run.id);
+    const target = tableBeside(tables, at, step, (item) => item.customers.some((c) => c.jobId === jobId));
     // On the week's end table: a new table with the same slot is added beyond it.
     if (!target) {
       onUpdateProposedRun(run.id, { moveJobId: jobId, toRunId: "new", newTable: step === 1 ? "after" : "before" });
@@ -12221,7 +12228,7 @@ function DeliveryScheduleView({
   // invoice, address or site supervisor, as the Scheduling system's Customer search).
   const matches = (c: DeliveryCustomerPayload) =>
     `${c.name} ${c.invoice} ${c.address} ${c.supervisor}`.toLowerCase().includes(query);
-  const shown = (
+  const sortedRuns = (
     query
       ? runs
           .map((r) => ({ ...r, customers: r.customers.filter(matches) }))
@@ -12237,6 +12244,12 @@ function DeliveryScheduleView({
       if (newRunId && b.id === newRunId) return 1;
       return Number(pinnedWeeks.has(arrWeekStart(b.deliveryDate))) - Number(pinnedWeeks.has(arrWeekStart(a.deliveryDate)));
     });
+  // A split customer's tables sit next to each other, as on the Scheduling system.
+  const shown = keepSharedCustomersTogether(
+    sortedRuns,
+    (run) => run.deliveryDate,
+    (run) => (run.id === newRunId ? [] : run.customers.map((c) => c.jobId)),
+  );
   const matchCount = shown.reduce((n, r) => n + r.customers.length, 0);
   // Editing works as on the Scheduling system's Delivery Schedule:
   // - Propose Delivery: every field; customers can be added and removed, runs deleted.
@@ -12507,8 +12520,9 @@ function DeliveryScheduleView({
                         {isPropose && (() => {
                           const tables = weekTables(run);
                           const at = tables.findIndex((item) => item.id === run.id);
-                          const above = at > 0 ? tables[at - 1] : null;
-                          const below = at >= 0 && at < tables.length - 1 ? tables[at + 1] : null;
+                          const holds = (item: DeliveryRunPayload) => item.customers.some((other) => other.jobId === c.jobId);
+                          const above = tableBeside(tables, at, -1, holds);
+                          const below = tableBeside(tables, at, 1, holds);
                           const slotOf = (item: DeliveryRunPayload) => `${arrLong(item.deliveryDate)} ${item.departureTime}`;
                           return (
                             <td className="rti-move-cell">

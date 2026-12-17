@@ -1,6 +1,7 @@
 "use client";
 
 import { cleanDeliveryStockRemark } from "@/lib/delivery-remark";
+import { keepSharedCustomersTogether, tableBeside } from "@/lib/delivery-order";
 import {
   AlertTriangle,
   Briefcase,
@@ -11841,8 +11842,8 @@ function DeliveryPlanningView({
 
   function moveStopToTable(run: DeliveryRun, jobId: string, step: -1 | 1) {
     const tables = weekTablesOf(run);
-    const existing = tables[tables.findIndex((item) => item.id === run.id) + step];
-    if (existing?.jobIds.includes(jobId)) return;
+    const at = tables.findIndex((item) => item.id === run.id);
+    const existing = tableBeside(tables, at, step, (item) => item.jobIds.includes(jobId));
     // On the week's end table: a new table with the same slot is added beyond it (just
     // before or after it in the list, which decides its place among same-slot tables).
     const target: DeliveryRun = existing ?? {
@@ -12084,7 +12085,7 @@ function DeliveryPlanningView({
   const tableCols = stage === "propose" ? 13 : 12;
 
   const visibleRuns = useMemo(() => {
-    return runs
+    const sorted = runs
       .map((run) => {
         const runJobs = run.jobIds
           .map((id) => jobById.get(id))
@@ -12138,6 +12139,12 @@ function DeliveryPlanningView({
           runs.indexOf(a.run) - runs.indexOf(b.run)
         );
       });
+    // A split customer's tables sit next to each other (the run just created stays first).
+    return keepSharedCustomersTogether(
+      sorted,
+      ({ run }) => run.deliveryDate ?? "",
+      ({ run }) => (run.id === newRunId ? [] : run.jobIds),
+    );
   }, [
     runs,
     jobById,
@@ -12884,8 +12891,9 @@ function DeliveryPlanningView({
                           {stage === "propose" && (() => {
                             const tables = weekTablesOf(run);
                             const at = tables.findIndex((item) => item.id === run.id);
-                            const above = at > 0 ? tables[at - 1] : null;
-                            const below = at >= 0 && at < tables.length - 1 ? tables[at + 1] : null;
+                            const holds = (item: DeliveryRun) => item.jobIds.includes(job.id);
+                            const above = tableBeside(tables, at, -1, holds);
+                            const below = tableBeside(tables, at, 1, holds);
                             const slotOf = (item: DeliveryRun) =>
                               `${formatDateOnly(item.deliveryDate)} ${item.departureTime || "09:00"}`;
                             return (
