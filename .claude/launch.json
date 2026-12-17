@@ -69,6 +69,20 @@
         "public/site-check"
       ],
       "port": 3021
+    },
+    {
+      "name": "sitevisit-live-3022",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "3022",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "sitevisit-live"
+      ],
+      "port": 3022
     }
   ]
 }
